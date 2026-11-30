@@ -45,8 +45,9 @@ pub mod ura;
 use serde::{Deserialize, Serialize};
 
 pub use canonical::{
-    run_canonical_pathways, simulate_map, simulate_map_in_kg, CanonicalPathwayHit, MapNodeState,
-    MapSimulationResult,
+    format_pathway_rescue_csv, format_pathway_rescue_json, run_canonical_pathways,
+    screen_pathway_clamps_in_kg, simulate_map, simulate_map_in_kg, CanonicalPathwayHit,
+    MapNodeState, MapSimulationResult, PathwayRescueScreenReport, PathwayRescueTarget,
 };
 pub use cna::{run_causal_networks, CausalNetworkHit, CausalPathHop};
 pub use dataset::{

@@ -23,8 +23,9 @@ mod theme;
 mod tui;
 
 use ca_core::{
-    builtin_cohorts, compute_regulator_rank_diff, format_regulator_rank_diff_csv,
-    format_regulator_rank_diff_json, parse_expression_table, run_core_analysis,
+    builtin_cohorts, compute_regulator_rank_diff, format_pathway_rescue_csv,
+    format_pathway_rescue_json, format_regulator_rank_diff_csv, format_regulator_rank_diff_json,
+    parse_expression_table, run_core_analysis, screen_pathway_clamps_in_kg,
     seed_kb::build_seed_knowledge_graph, simulate_map, CoreAnalysisConfig,
 };
 use ca_streams::{
@@ -121,6 +122,28 @@ enum Commands {
         #[arg(long, default_value = "regulator_rank_diff.json")]
         json_out: PathBuf,
         /// Optional output CSV path for the rank-comparison diff ledger
+        #[arg(long)]
+        csv_out: Option<PathBuf>,
+        /// Minimum |log2FC| cutoff
+        #[arg(long, default_value_t = 1.0)]
+        fc_cutoff: f64,
+        /// Maximum BH-FDR cutoff
+        #[arg(long, default_value_t = 0.05)]
+        fdr_cutoff: f64,
+    },
+
+    /// Screen all pathway members under +/-1.0 MAP clamps to rank single-node pathway rescue targets
+    RescueScreen {
+        /// Optional path to differential expression CSV/TSV (defaults to built-in cohort 0)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Target pathway ID (defaults to top enriched canonical pathway)
+        #[arg(long)]
+        pathway: Option<String>,
+        /// Output JSON path for ranked single-node rescue targets
+        #[arg(long, default_value = "pathway_rescue_screen.json")]
+        json_out: PathBuf,
+        /// Optional output CSV path for ranked single-node rescue targets
         #[arg(long)]
         csv_out: Option<PathBuf>,
         /// Minimum |log2FC| cutoff
@@ -691,6 +714,91 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(csv_path) = csv_out {
                 std::fs::write(&csv_path, format_regulator_rank_diff_csv(&digest))?;
                 println!("Saved Regulator Rank Diff CSV -> {}", csv_path.display());
+            }
+        }
+        Commands::RescueScreen {
+            input,
+            pathway,
+            json_out,
+            csv_out,
+            fc_cutoff,
+            fdr_cutoff,
+        } => {
+            let store = open_seeded_db(&db_path)?;
+            let graph = store.load_knowledge_graph()?;
+            let dataset = if let Some(in_path) = input {
+                let raw = std::fs::read_to_string(&in_path)?;
+                let name = in_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Input");
+                parse_expression_table(name, &raw)?
+            } else {
+                builtin_cohorts()
+                    .into_iter()
+                    .next()
+                    .ok_or("No built-in expression cohorts available")?
+            };
+            let cfg = CoreAnalysisConfig {
+                abs_log2fc_cutoff: fc_cutoff,
+                fdr_cutoff,
+                ..CoreAnalysisConfig::default()
+            };
+            let active = dataset.filter_active(cfg.abs_log2fc_cutoff, cfg.fdr_cutoff, &graph);
+            let report = if let Some(cached) = store.get_cached_analysis(&dataset, &cfg)? {
+                cached
+            } else {
+                let r = run_core_analysis(&dataset, &graph, &cfg);
+                store.put_cached_analysis(&dataset, &cfg, &r)?;
+                r
+            };
+            let pw_def = if let Some(ref pid) = pathway {
+                graph
+                    .pathways
+                    .iter()
+                    .find(|p| p.id == *pid)
+                    .ok_or_else(|| format!("Pathway ID '{pid}' not found in knowledge graph"))?
+            } else {
+                let top_id = report
+                    .canonical_pathways
+                    .first()
+                    .map(|p| p.pathway_id.as_str())
+                    .ok_or("No enriched canonical pathway found for cohort")?;
+                graph
+                    .pathways
+                    .iter()
+                    .find(|p| p.id == top_id)
+                    .ok_or("Top enriched pathway missing from knowledge graph")?
+            };
+            let screen = screen_pathway_clamps_in_kg(
+                pw_def,
+                &active,
+                &graph,
+                cfg.map_damping,
+                cfg.map_iterations,
+            );
+            let json_txt = format_pathway_rescue_json(&screen)?;
+            std::fs::write(&json_out, json_txt)?;
+            let top_str = screen
+                .targets
+                .first()
+                .map(|t| {
+                    format!(
+                        "{} {} (-{:.1}%)",
+                        t.node_id, t.action_label, t.rescue_attenuation_pct
+                    )
+                })
+                .unwrap_or_else(|| "none".to_string());
+            println!(
+                "Saved Pathway Rescue Screen ({} | {} nodes | top target: {}) -> {}",
+                screen.pathway_id,
+                screen.node_count,
+                top_str,
+                json_out.display()
+            );
+            if let Some(csv_path) = csv_out {
+                std::fs::write(&csv_path, format_pathway_rescue_csv(&screen))?;
+                println!("Saved Pathway Rescue Screen CSV -> {}", csv_path.display());
             }
         }
     }

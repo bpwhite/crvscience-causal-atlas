@@ -331,6 +331,265 @@ pub fn simulate_map_in_kg(
     simulate_map(&enriched, active, user_clamps, damping, iterations)
 }
 
+/// Ranked single-node perturbation rescue target for a canonical pathway MAP simulation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathwayRescueTarget {
+    pub node_id: String,
+    pub recommended_clamp: f64,
+    pub action_label: String,
+    pub baseline_activity: f64,
+    pub clamped_mean_abs_activity: f64,
+    pub rescue_attenuation_pct: f64,
+    pub attenuated_nodes: usize,
+}
+
+/// Complete in-silico pathway clamp rescue screening summary for a pathway under an active dataset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathwayRescueScreenReport {
+    pub schema_version: String,
+    pub dataset_name: String,
+    pub pathway_id: String,
+    pub pathway_name: String,
+    pub node_count: usize,
+    pub baseline_mean_abs_activity: f64,
+    pub targets: Vec<PathwayRescueTarget>,
+}
+
+/// Screens every member node of `pathway` under `+1.0` (Activate) and `-1.0` (Inhibit) MAP clamps
+/// in `kg`, ranking single-node interventions by percent attenuation of baseline pathway activity magnitude.
+pub fn screen_pathway_clamps_in_kg(
+    pathway: &PathwayDef,
+    active: &ActiveDataset,
+    kg: &KnowledgeGraph,
+    damping: f64,
+    iterations: usize,
+) -> PathwayRescueScreenReport {
+    let induced = crate::layout::induce_pathway_topology_edges(pathway, kg);
+    let mut enriched = pathway.clone();
+    enriched.topology_edges = induced;
+
+    let baseline = simulate_map(&enriched, active, &BTreeMap::new(), damping, iterations);
+    let node_ids: Vec<String> = baseline.states.keys().cloned().collect();
+    let node_count = node_ids.len();
+    let baseline_mean_abs = if node_count > 0 {
+        baseline
+            .states
+            .values()
+            .map(|s| s.predicted_activity.abs())
+            .sum::<f64>()
+            / (node_count as f64)
+    } else {
+        0.0
+    };
+
+    let mut targets = Vec::with_capacity(node_count);
+    for nid in &node_ids {
+        let base_act = baseline
+            .states
+            .get(nid)
+            .map(|s| s.predicted_activity)
+            .unwrap_or(0.0);
+
+        let mut best_clamp = -1.0_f64;
+        let mut best_mean_abs = baseline_mean_abs;
+        let mut best_atten_pct = f64::NEG_INFINITY;
+        let mut best_atten_nodes = 0usize;
+
+        for clamp_val in [-1.0_f64, 1.0_f64] {
+            let mut clamps = BTreeMap::new();
+            clamps.insert(nid.clone(), clamp_val);
+            let sim = simulate_map(&enriched, active, &clamps, damping, iterations);
+            // Measure residual aberrant activity over all non-clamped pathway nodes
+            let mut sum_abs = 0.0_f64;
+            let mut base_other_abs = 0.0_f64;
+            let mut other_cnt = 0usize;
+            let mut attenuated = 0usize;
+            for (k, st) in &sim.states {
+                if k == nid {
+                    continue;
+                }
+                let base_k = baseline
+                    .states
+                    .get(k)
+                    .map(|s| s.predicted_activity)
+                    .unwrap_or(0.0);
+                sum_abs += st.predicted_activity.abs();
+                base_other_abs += base_k.abs();
+                other_cnt += 1;
+                if st.predicted_activity.abs() + 0.05 < base_k.abs()
+                    || (base_k.abs() >= 0.15 && st.predicted_activity * base_k < 0.0)
+                {
+                    attenuated += 1;
+                }
+            }
+            let mean_other = if other_cnt > 0 {
+                sum_abs / (other_cnt as f64)
+            } else {
+                0.0
+            };
+            let base_other_mean = if other_cnt > 0 {
+                base_other_abs / (other_cnt as f64)
+            } else {
+                0.0
+            };
+            let atten_pct = if base_other_mean > 1e-6 {
+                ((base_other_mean - mean_other) / base_other_mean) * 100.0
+            } else {
+                0.0
+            };
+            if atten_pct > best_atten_pct
+                || ((atten_pct - best_atten_pct).abs() < 1e-9 && attenuated > best_atten_nodes)
+            {
+                best_atten_pct = atten_pct;
+                best_clamp = clamp_val;
+                best_mean_abs = mean_other;
+                best_atten_nodes = attenuated;
+            }
+        }
+
+        let action_label = if best_clamp < 0.0 {
+            "Inhibit (-1)".to_string()
+        } else {
+            "Activate (+1)".to_string()
+        };
+        targets.push(PathwayRescueTarget {
+            node_id: nid.clone(),
+            recommended_clamp: best_clamp,
+            action_label,
+            baseline_activity: base_act,
+            clamped_mean_abs_activity: best_mean_abs,
+            rescue_attenuation_pct: if best_atten_pct.is_finite() {
+                best_atten_pct
+            } else {
+                0.0
+            },
+            attenuated_nodes: best_atten_nodes,
+        });
+    }
+
+    targets.sort_by(|a, b| {
+        b.rescue_attenuation_pct
+            .total_cmp(&a.rescue_attenuation_pct)
+            .then_with(|| b.attenuated_nodes.cmp(&a.attenuated_nodes))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+
+    PathwayRescueScreenReport {
+        schema_version: "causal-atlas-rescue-screen/v1".to_string(),
+        dataset_name: active.name.clone(),
+        pathway_id: pathway.id.clone(),
+        pathway_name: pathway.name.clone(),
+        node_count,
+        baseline_mean_abs_activity: baseline_mean_abs,
+        targets,
+    }
+}
+
+fn json_escape_canonical(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Formats a [`PathwayRescueScreenReport`] as pretty-printed JSON.
+pub fn format_pathway_rescue_json(report: &PathwayRescueScreenReport) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(
+        out,
+        "  \"schema_version\": \"{}\",",
+        json_escape_canonical(&report.schema_version)
+    );
+    let _ = writeln!(
+        out,
+        "  \"dataset_name\": \"{}\",",
+        json_escape_canonical(&report.dataset_name)
+    );
+    let _ = writeln!(
+        out,
+        "  \"pathway_id\": \"{}\",",
+        json_escape_canonical(&report.pathway_id)
+    );
+    let _ = writeln!(
+        out,
+        "  \"pathway_name\": \"{}\",",
+        json_escape_canonical(&report.pathway_name)
+    );
+    let _ = writeln!(out, "  \"node_count\": {},", report.node_count);
+    let base_mean = if report.baseline_mean_abs_activity.is_finite() {
+        report.baseline_mean_abs_activity
+    } else {
+        0.0
+    };
+    let _ = writeln!(out, "  \"baseline_mean_abs_activity\": {base_mean:.6},");
+    let _ = writeln!(out, "  \"targets\": [");
+    let n = report.targets.len();
+    for (idx, t) in report.targets.iter().enumerate() {
+        let comma = if idx + 1 < n { "," } else { "" };
+        let base_a = if t.baseline_activity.is_finite() { t.baseline_activity } else { 0.0 };
+        let clamp_m = if t.clamped_mean_abs_activity.is_finite() {
+            t.clamped_mean_abs_activity
+        } else {
+            0.0
+        };
+        let atten = if t.rescue_attenuation_pct.is_finite() {
+            t.rescue_attenuation_pct
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            out,
+            "    {{\"node_id\": \"{}\", \"recommended_clamp\": {:.1}, \"action_label\": \"{}\", \"baseline_activity\": {base_a:.6}, \"clamped_mean_abs_activity\": {clamp_m:.6}, \"rescue_attenuation_pct\": {atten:.4}, \"attenuated_nodes\": {}}}{}",
+            json_escape_canonical(&t.node_id),
+            t.recommended_clamp,
+            json_escape_canonical(&t.action_label),
+            t.attenuated_nodes,
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    Ok(out)
+}
+
+/// Formats a [`PathwayRescueScreenReport`] as a tidy CSV table.
+pub fn format_pathway_rescue_csv(report: &PathwayRescueScreenReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "rank,pathway_id,node_id,recommended_clamp,action_label,baseline_activity,clamped_mean_abs_activity,rescue_attenuation_pct,attenuated_nodes\n",
+    );
+    for (idx, t) in report.targets.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "{},{},{},{:+.1},{},{:+.4},{:.4},{:.2},{}",
+            idx + 1,
+            report.pathway_id,
+            t.node_id,
+            t.recommended_clamp,
+            t.action_label,
+            t.baseline_activity,
+            t.clamped_mean_abs_activity,
+            t.rescue_attenuation_pct,
+            t.attenuated_nodes
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,5 +735,34 @@ mod tests {
         let z = hits[0].activation_z.expect("Z present");
         // Only the 2 signed members (A, B) contribute to kramer_activation_z => z = 2 / sqrt(2)
         assert!((z - 2.0_f64.sqrt()).abs() < 1e-9, "got z={z}");
+    }
+
+    #[test]
+    fn pathway_rescue_screen_ranks_causal_attenuators_and_formats_outputs() {
+        let kg = crate::seed_kb::build_seed_knowledge_graph();
+        let cohorts = crate::dataset::builtin_cohorts();
+        let active = cohorts[0].filter_active(1.0, 0.05, &kg);
+        let hits = run_canonical_pathways(&active, &kg);
+        let top_hit = &hits[0];
+        let pw = kg
+            .pathways
+            .iter()
+            .find(|p| p.id == top_hit.pathway_id)
+            .expect("top pathway present in KB");
+
+        let screen = screen_pathway_clamps_in_kg(pw, &active, &kg, 0.82, 16);
+        assert_eq!(screen.schema_version, "causal-atlas-rescue-screen/v1");
+        assert_eq!(screen.node_count, screen.targets.len());
+        assert!(!screen.targets.is_empty());
+        assert!(
+            screen.targets[0].rescue_attenuation_pct >= screen.targets.last().unwrap().rescue_attenuation_pct
+        );
+        assert!(screen.targets[0].rescue_attenuation_pct > 0.0);
+
+        let json = format_pathway_rescue_json(&screen).expect("rescue JSON");
+        assert!(json.contains("causal-atlas-rescue-screen/v1"));
+        let csv = format_pathway_rescue_csv(&screen);
+        assert!(csv.starts_with("rank,pathway_id,node_id,recommended_clamp"));
+        assert_eq!(csv.lines().count(), screen.targets.len() + 1);
     }
 }

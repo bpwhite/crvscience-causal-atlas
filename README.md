@@ -20,7 +20,7 @@
 
 `ca-core` implements five integrated causal inference engines (detailed mathematically in [`docs/SCIENTIFIC_METHODS.md`](docs/SCIENTIFIC_METHODS.md)):
 
-1. **Canonical Pathway Over-Representation & MAP Simulation (`canonical.rs`)**: One-sided right-tail Fisher's exact enrichment with Benjamini-Hochberg FDR adjusted over the **full tested pathway count `m`** (not only the overlapping subset), combined with signed pathway Activation Z-score and iterative Molecule Activity Predictor (`simulate_map_in_kg`) propagation.
+1. **Canonical Pathway Over-Representation, MAP Simulation & Rescue Screening (`canonical.rs`)**: One-sided right-tail Fisher's exact enrichment with Benjamini-Hochberg FDR adjusted over the **full tested pathway count `m`** (not only the overlapping subset), combined with signed pathway Activation Z-score, iterative Molecule Activity Predictor (`simulate_map_in_kg`) propagation, and systematic single-node `±1.0` clamp **Pathway Rescue Screening** (`screen_pathway_clamps_in_kg` + 1-click GUI/Ctrl+K application).
 2. **Upstream Regulator Analysis & Mechanistic Networks (`ura.rs`)**: Krämer et al. (2014) signed Activation Z-scores and skewness-adjusted Z-scores excluding unsigned (`Ambiguous` / `expected_dir == 0`) members from Z-score numerators/denominators, total-hypothesis BH-FDR, target concordance evaluated against `z.signum()` (so downregulated targets of inhibited regulators with `z <= -2.0` score `consistent = true`), and transitive-triangle Mechanistic Networks.
 3. **Multi-Hop Causal Network Analysis (`cna.rs`)**: Bounded shortest-path search (`K = 1..=3`) across signaling (`E_a`) and transcriptional (`E_t`) edges with `log2` in-degree-binned Monte Carlo permutation p-values sampled via unbiased **partial Fisher-Yates** shuffling.
 4. **Downstream Effects & Regulator Effects (`dea.rs`)**: Signed Gene Ontology / Open Targets biological process and disease enrichment rendered as a hierarchical TreeMap, bridged with consistent URA targets into 3-tier Regulator Effects cascades.
@@ -61,6 +61,7 @@ Subcommands:
 - `analyze [--input <PATH>] [--output <PATH>] [--fc-cutoff <F64>] [--fdr-cutoff <F64>]`: Run headless Core Analysis (`--output` defaults to `causal_atlas_report.json`, `--fc-cutoff` `1.0`, `--fdr-cutoff` `0.05`)
 - `export-svg [--input <PATH>] [--out-dir <DIR>]`: Export `downstream_effects_treemap.svg` and `<pathway_id>_pathway_map.svg` (default `--out-dir`: `.`)
 - `diff [--input-a <PATH>] [--input-b <PATH>] [--json-out <PATH>] [--csv-out <PATH>] [--fc-cutoff <F64>] [--fdr-cutoff <F64>]`: Compare two perturbation/cohort conditions and export a **Regulator Rank-Comparison Diff Digest** (ranks, rank shifts, `delta_z`, direction flips, Spearman `rho`) as JSON and/or CSV
+- `rescue-screen [--input <PATH>] [--pathway <ID>] [--json-out <PATH>] [--csv-out <PATH>] [--fc-cutoff <F64>] [--fdr-cutoff <F64>]`: Screen every node of a canonical pathway under `±1.0` MAP clamps and export ranked single-node attenuation targets as JSON and/or CSV
 
 ```bash
 # 1. Run all unit & headless validation tests across the workspace
@@ -98,7 +99,7 @@ Observed results on the `HUVEC + TNF Inflammatory Cascade` (`28` measured genes,
 
 Artifacts: [`validation/causal_atlas_validation_summary.json`](validation/causal_atlas_validation_summary.json), [`validation/upstream_regulators_ranked.csv`](validation/upstream_regulators_ranked.csv), and [`validation/README.md`](validation/README.md).
 
-- **Workspace Release Test Suite (`cargo test --release`)**: `44 passed; 0 failed` (`ca-app` 15, `ca-core` 20 + 3 `headless_validation`, `ca-streams` 6) with `0` non-test `.unwrap()` calls across all crates.
+- **Workspace Release Test Suite (`cargo test --release`)**: `45 passed; 0 failed` (`ca-app` 15, `ca-core` 21 + 3 `headless_validation`, `ca-streams` 6) with `0` non-test `.unwrap()` calls across all crates.
 
 ## Citation & CRV Science Apps Hub
 

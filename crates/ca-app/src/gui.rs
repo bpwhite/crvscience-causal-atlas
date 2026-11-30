@@ -25,10 +25,11 @@ use ca_core::{
     build_mechanistic_network, builtin_cohorts, compute_pathway_world_layout_cached,
     compute_regulator_rank_diff, compute_tiered_causal_layout, format_regulator_rank_diff_csv,
     format_regulator_rank_diff_json, parse_expression_table, recompute_and_cache_pathway_layout,
-    run_comparison_analysis, run_core_analysis, seed_kb::build_seed_knowledge_graph,
-    select_stratified_mechanistic_targets, simulate_map_in_kg, ComparisonMetric,
-    CoreAnalysisConfig, CoreAnalysisReport, EdgeSign, EntityKind, ExpressionDataset,
-    KnowledgeGraph, PredictedState, SubcellularLocation, TieredNodeSpec, MIN_NODE_DX, MIN_NODE_DY,
+    run_comparison_analysis, run_core_analysis, screen_pathway_clamps_in_kg,
+    seed_kb::build_seed_knowledge_graph, select_stratified_mechanistic_targets, simulate_map_in_kg,
+    ComparisonMetric, CoreAnalysisConfig, CoreAnalysisReport, EdgeSign, EntityKind,
+    ExpressionDataset, KnowledgeGraph, PathwayRescueScreenReport, PredictedState,
+    SubcellularLocation, TieredNodeSpec, MIN_NODE_DX, MIN_NODE_DY,
 };
 use ca_streams::{
     client::{fetch_remote_stream_conditional, import_local_stream_file},
@@ -288,6 +289,7 @@ enum GuiAction {
         hit_idx: usize,
         switch_tab: bool,
     },
+    RunPathwayRescueScreen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +304,7 @@ enum CaPaletteAction {
     SyncAllCohorts,
     FitPathwayCamera,
     ClearMapClamps,
+    RunPathwayRescueScreen,
     ToggleTheme,
     ExportReportJson,
     ExportPathwaySvg,
@@ -388,6 +391,13 @@ const CA_PALETTE_COMMANDS: &[CaPaletteCommand] = &[
         hotkey: "R",
         keywords: "clear reset map clamps drug rescue",
         action: CaPaletteAction::ClearMapClamps,
+    },
+    CaPaletteCommand {
+        label: "Pathway: Screen In-Silico Clamp Rescue Targets",
+        category: "Simulation",
+        hotkey: "",
+        keywords: "pathway rescue screen knockdown clamp attenuation target map",
+        action: CaPaletteAction::RunPathwayRescueScreen,
     },
     CaPaletteCommand {
         label: "Toggle Dark / Publication Light Theme",
@@ -509,6 +519,7 @@ pub struct CausalAtlasApp {
     selected_pathway_node: Option<String>,
     map_user_clamps: BTreeMap<String, f64>,
     active_drug_rescue_name: Option<String>,
+    pathway_rescue_screen: Option<PathwayRescueScreenReport>,
     selected_perturb_idx: usize,
     about_open: bool,
     selected_ura_idx: usize,
@@ -657,6 +668,7 @@ impl CausalAtlasApp {
             selected_pathway_node: None,
             map_user_clamps: BTreeMap::new(),
             active_drug_rescue_name: None,
+            pathway_rescue_screen: None,
             selected_perturb_idx: 0,
             about_open: false,
             selected_ura_idx: 0,
@@ -1596,6 +1608,39 @@ impl CausalAtlasApp {
                     "Applied Drug Rescue '{}' ({} MAP node clamps active)",
                     hit.perturbagen, count
                 );
+            }
+            GuiAction::RunPathwayRescueScreen => {
+                if let Some(pw_id) = self.active_pathway_id() {
+                    if let Some(pw_def) = self.kg.pathways.iter().find(|p| p.id == pw_id) {
+                        let active = self.cohorts[self.active_cohort_idx].filter_active(
+                            self.config.abs_log2fc_cutoff,
+                            self.config.fdr_cutoff,
+                            &self.kg,
+                        );
+                        let screen = screen_pathway_clamps_in_kg(
+                            pw_def,
+                            &active,
+                            &self.kg,
+                            self.config.map_damping,
+                            self.config.map_iterations,
+                        );
+                        let summary_top = screen
+                            .targets
+                            .first()
+                            .map(|t| {
+                                format!(
+                                    "{} {} (-{:.1}%)",
+                                    t.node_id, t.action_label, t.rescue_attenuation_pct
+                                )
+                            })
+                            .unwrap_or_else(|| "none".to_string());
+                        self.status_banner = format!(
+                            "Rescue Screen {} ({} nodes): top target {}",
+                            screen.pathway_id, screen.node_count, summary_top
+                        );
+                        self.pathway_rescue_screen = Some(screen);
+                    }
+                }
             }
         }
     }
@@ -3141,6 +3186,40 @@ impl CausalAtlasApp {
                                 .size(11.5)
                                 .color(pal.activated_strong),
                         );
+                    }
+                    ui.separator();
+                    if ui
+                        .small_button("Rescue Screen")
+                        .on_hover_text("Screen +/-1.0 MAP clamps on every pathway node to rank top attenuation targets")
+                        .clicked()
+                    {
+                        actions.push(GuiAction::RunPathwayRescueScreen);
+                    }
+                    if let Some(ref screen) = self.pathway_rescue_screen {
+                        if screen.pathway_id == pw_def.id {
+                            for tgt in screen.targets.iter().take(3) {
+                                let sign_tag = if tgt.recommended_clamp < 0.0 { "-1" } else { "+1" };
+                                if ui
+                                    .small_button(format!(
+                                        "{} ({sign_tag}: -{:.0}%)",
+                                        tgt.node_id, tgt.rescue_attenuation_pct
+                                    ))
+                                    .on_hover_text(format!(
+                                        "Apply {} clamp to {} (attenuates {} node(s), {:.1}% mean |activity| reduction)",
+                                        tgt.action_label,
+                                        tgt.node_id,
+                                        tgt.attenuated_nodes,
+                                        tgt.rescue_attenuation_pct
+                                    ))
+                                    .clicked()
+                                {
+                                    actions.push(GuiAction::SetNodeClamp(
+                                        tgt.node_id.clone(),
+                                        Some(tgt.recommended_clamp),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 });
 
@@ -5724,6 +5803,10 @@ impl CausalAtlasApp {
             CaPaletteAction::SyncAllCohorts => actions.push(GuiAction::RecomputeAllComparison),
             CaPaletteAction::FitPathwayCamera => actions.push(GuiAction::FitPathwayViewport),
             CaPaletteAction::ClearMapClamps => actions.push(GuiAction::ClearAllClamps),
+            CaPaletteAction::RunPathwayRescueScreen => {
+                self.active_tab = WorkbenchTab::PathwayAtlas;
+                actions.push(GuiAction::RunPathwayRescueScreen);
+            }
             CaPaletteAction::ToggleTheme => actions.push(GuiAction::TogglePalette),
             CaPaletteAction::ExportReportJson => actions.push(GuiAction::ExportJsonReportDialog),
             CaPaletteAction::ExportPathwaySvg => actions.push(GuiAction::ExportPathwaySvgDialog),
@@ -6761,6 +6844,17 @@ mod tests {
         let (ra, rb) = app.diff_report_pair().expect("built-in cohorts pair");
         let digest = compute_regulator_rank_diff(ra, rb);
         assert!(!digest.entries.is_empty());
+
+        send_key(&mut app, egui::Key::K, true);
+        assert!(app.show_command_palette);
+        app.command_palette_query = "clamp rescue targets".to_string();
+        send_key(&mut app, egui::Key::Enter, false);
+        assert!(!app.show_command_palette);
+        assert_eq!(app.active_tab, WorkbenchTab::PathwayAtlas);
+        assert!(
+            app.pathway_rescue_screen.is_some(),
+            "Ctrl+K Rescue Screen command should populate pathway_rescue_screen"
+        );
 
         send_key(&mut app, egui::Key::K, true);
         assert!(app.show_command_palette);
