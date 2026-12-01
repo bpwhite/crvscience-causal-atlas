@@ -23,12 +23,14 @@ use crate::theme::{
 };
 use ca_core::{
     build_mechanistic_network, builtin_cohorts, compute_pathway_world_layout_cached,
-    compute_regulator_rank_diff, compute_tiered_causal_layout, format_regulator_rank_diff_csv,
+    compute_regulator_rank_diff, compute_tiered_causal_layout, format_perturbation_synergy_csv,
+    format_perturbation_synergy_json, format_regulator_rank_diff_csv,
     format_regulator_rank_diff_json, parse_expression_table, recompute_and_cache_pathway_layout,
     run_comparison_analysis, run_core_analysis, screen_pathway_clamps_in_kg,
-    seed_kb::build_seed_knowledge_graph, select_stratified_mechanistic_targets, simulate_map_in_kg,
-    ComparisonMetric, CoreAnalysisConfig, CoreAnalysisReport, EdgeSign, EntityKind,
-    ExpressionDataset, KnowledgeGraph, PathwayRescueScreenReport, PredictedState,
+    screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph,
+    select_stratified_mechanistic_targets, simulate_map_in_kg, ComparisonMetric,
+    CoreAnalysisConfig, CoreAnalysisReport, EdgeSign, EntityKind, ExpressionDataset,
+    KnowledgeGraph, PathwayRescueScreenReport, PerturbationSynergyReport, PredictedState,
     SubcellularLocation, TieredNodeSpec, MIN_NODE_DX, MIN_NODE_DY,
 };
 use ca_streams::{
@@ -178,6 +180,23 @@ impl RegStateFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerturbRoleFilter {
+    All,
+    Reversers,
+    Mimickers,
+}
+
+impl PerturbRoleFilter {
+    fn matches(self, connectivity_score: f64) -> bool {
+        match self {
+            Self::All => true,
+            Self::Reversers => connectivity_score <= -25.0,
+            Self::Mimickers => connectivity_score >= 25.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UraSortCol {
     Regulator,
     Type,
@@ -289,7 +308,14 @@ enum GuiAction {
         hit_idx: usize,
         switch_tab: bool,
     },
+    ApplyPairDrugRescue {
+        pair_idx: usize,
+        switch_tab: bool,
+    },
     RunPathwayRescueScreen,
+    RunPerturbationSynergyScreen,
+    ExportPerturbationSynergyJsonDialog,
+    ExportPerturbationSynergyCsvDialog,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,11 +331,14 @@ enum CaPaletteAction {
     FitPathwayCamera,
     ClearMapClamps,
     RunPathwayRescueScreen,
+    RunPerturbationSynergyScreen,
     ToggleTheme,
     ExportReportJson,
     ExportPathwaySvg,
     ExportRankDiffJson,
     ExportRankDiffCsv,
+    ExportPerturbationSynergyJson,
+    ExportPerturbationSynergyCsv,
     ToggleAbout,
 }
 
@@ -400,6 +429,13 @@ const CA_PALETTE_COMMANDS: &[CaPaletteCommand] = &[
         action: CaPaletteAction::RunPathwayRescueScreen,
     },
     CaPaletteCommand {
+        label: "Perturbation: Screen Complementary Reverser Synergy Pairs",
+        category: "Analysis",
+        hotkey: "",
+        keywords: "perturbation synergy drug combination reverser coverage screen",
+        action: CaPaletteAction::RunPerturbationSynergyScreen,
+    },
+    CaPaletteCommand {
         label: "Toggle Dark / Publication Light Theme",
         category: "View",
         hotkey: "",
@@ -433,6 +469,20 @@ const CA_PALETTE_COMMANDS: &[CaPaletteCommand] = &[
         hotkey: "",
         keywords: "export regulator rank diff comparison digest csv",
         action: CaPaletteAction::ExportRankDiffCsv,
+    },
+    CaPaletteCommand {
+        label: "Export Perturbation Synergy Screen (JSON)",
+        category: "Export",
+        hotkey: "",
+        keywords: "export perturbation synergy combination reverser json",
+        action: CaPaletteAction::ExportPerturbationSynergyJson,
+    },
+    CaPaletteCommand {
+        label: "Export Perturbation Synergy Screen (CSV)",
+        category: "Export",
+        hotkey: "",
+        keywords: "export perturbation synergy combination reverser csv",
+        action: CaPaletteAction::ExportPerturbationSynergyCsv,
     },
     CaPaletteCommand {
         label: "Toggle About Causal Atlas Dialog",
@@ -520,6 +570,9 @@ pub struct CausalAtlasApp {
     map_user_clamps: BTreeMap<String, f64>,
     active_drug_rescue_name: Option<String>,
     pathway_rescue_screen: Option<PathwayRescueScreenReport>,
+    perturbation_synergy: Option<PerturbationSynergyReport>,
+    perturb_search: String,
+    perturb_role_filter: PerturbRoleFilter,
     selected_perturb_idx: usize,
     about_open: bool,
     selected_ura_idx: usize,
@@ -669,6 +722,9 @@ impl CausalAtlasApp {
             map_user_clamps: BTreeMap::new(),
             active_drug_rescue_name: None,
             pathway_rescue_screen: None,
+            perturbation_synergy: None,
+            perturb_search: String::new(),
+            perturb_role_filter: PerturbRoleFilter::All,
             selected_perturb_idx: 0,
             about_open: false,
             selected_ura_idx: 0,
@@ -885,6 +941,7 @@ impl CausalAtlasApp {
         let idx = self.active_cohort_idx;
         let (rep, hit) = self.compute_or_load_cached(idx);
         self.reports[idx] = rep;
+        self.perturbation_synergy = None;
         self.status_banner = format!(
             "{} '{}' ({})",
             if hit { "SQLite cache hit (<1 ms) for" } else { "Computed & cached in SQLite:" },
@@ -909,6 +966,7 @@ impl CausalAtlasApp {
         self.selected_cna_idx = 0;
         self.selected_reg_effect_idx = 0;
         self.selected_perturb_idx = 0;
+        self.perturbation_synergy = None;
     }
 
     fn active_pathway_id(&self) -> Option<String> {
@@ -922,6 +980,72 @@ impl CausalAtlasApp {
             .get(self.selected_pathway_idx)
             .map(|h| h.pathway_id.clone())
             .or_else(|| self.kg.pathways.first().map(|p| p.id.clone()))
+    }
+
+    fn compute_active_synergy_screen(&self) -> PerturbationSynergyReport {
+        let active = self.cohorts[self.active_cohort_idx].filter_active(
+            self.config.abs_log2fc_cutoff,
+            self.config.fdr_cutoff,
+            &self.kg,
+        );
+        screen_perturbation_synergy(
+            &active,
+            &self.reports[self.active_cohort_idx].perturbation_matches,
+            10,
+        )
+    }
+
+    fn focus_pathway_for_clamps(
+        &mut self,
+        target_clamps: &[(String, i8)],
+        matched_genes: &[String],
+    ) {
+        let rep = &self.reports[self.active_cohort_idx];
+        let best_pw_id = self
+            .kg
+            .pathways
+            .iter()
+            .max_by_key(|pw| {
+                let has_node = |g: &str| {
+                    pw.members.iter().any(|m| m == g)
+                        || pw.topology_edges.iter().any(|e| e.from == g || e.to == g)
+                };
+                let target_hits = target_clamps.iter().filter(|(g, _)| has_node(g)).count();
+                let deg_hits = matched_genes.iter().filter(|g| has_node(g)).count();
+                let rep_bonus = rep
+                    .canonical_pathways
+                    .iter()
+                    .position(|h| h.pathway_id == pw.id)
+                    .map(|pos| 100usize.saturating_sub(pos))
+                    .unwrap_or(0);
+                (target_hits * 1000 + deg_hits * 100 + rep_bonus, pw.members.len())
+            })
+            .map(|pw| pw.id.clone());
+
+        if let Some(pw_id) = best_pw_id {
+            if let Some(idx) = rep
+                .canonical_pathways
+                .iter()
+                .position(|h| h.pathway_id == pw_id)
+            {
+                self.selected_pathway_idx = idx;
+                self.override_pathway_id = None;
+            } else {
+                self.override_pathway_id = Some(pw_id.clone());
+            }
+            self.active_tab = WorkbenchTab::PathwayAtlas;
+            self.pathway_fit_pending = true;
+            self.camera_anim_progress = 1.0;
+            if let Some(pw_def) = self.kg.pathways.iter().find(|p| p.id == pw_id) {
+                let focus = target_clamps
+                    .iter()
+                    .map(|(g, _)| g)
+                    .chain(matched_genes.iter())
+                    .find(|g| pw_def.members.iter().any(|m| m == *g))
+                    .cloned();
+                self.selected_pathway_node = focus;
+            }
+        }
     }
 
     fn apply_action(&mut self, ctx: &egui::Context, action: GuiAction) {
@@ -940,6 +1064,8 @@ impl CausalAtlasApp {
                     self.selected_perturb_idx = 0;
                     self.map_user_clamps.clear();
                     self.active_drug_rescue_name = None;
+                    self.pathway_rescue_screen = None;
+                    self.perturbation_synergy = None;
                     self.mechanistic_node_offsets.clear();
                     self.re_node_offsets.clear();
                     self.pathway_fit_pending = true;
@@ -1232,6 +1358,71 @@ impl CausalAtlasApp {
                     );
                     self.save_csv_dialog(&default_name, &csv_text, "Regulator Rank Diff");
                 }
+            }
+            GuiAction::RunPerturbationSynergyScreen => {
+                let syn = self.compute_active_synergy_screen();
+                let top_pair = syn
+                    .pairs
+                    .first()
+                    .map(|p| {
+                        format!(
+                            "{} + {} ({:.1}% cov, +{:.1}% gain)",
+                            p.perturbagen_a,
+                            p.perturbagen_b,
+                            p.union_coverage_pct,
+                            p.complementary_gain_pct
+                        )
+                    })
+                    .unwrap_or_else(|| "none".to_string());
+                self.status_banner = format!(
+                    "Synergy Screen ({} reversers, {} pairs): top {}",
+                    syn.candidate_reverser_count,
+                    syn.pairs.len(),
+                    top_pair
+                );
+                self.perturbation_synergy = Some(syn);
+            }
+            GuiAction::ExportPerturbationSynergyJsonDialog => {
+                let syn = self
+                    .perturbation_synergy
+                    .clone()
+                    .unwrap_or_else(|| self.compute_active_synergy_screen());
+                let default_name = format!(
+                    "{}_perturbation_synergy.json",
+                    sanitize_filename_stem(&syn.dataset_name)
+                );
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON Perturbation Synergy", &["json"])
+                    .set_file_name(&default_name)
+                    .save_file()
+                {
+                    match format_perturbation_synergy_json(&syn)
+                        .and_then(|txt| std::fs::write(&path, txt).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => {
+                            self.status_banner = format!(
+                                "Exported Perturbation Synergy JSON ({} pairs) to {}",
+                                syn.pairs.len(),
+                                path.display()
+                            );
+                        }
+                        Err(e) => self.status_banner = format!("Synergy JSON export error: {e}"),
+                    }
+                }
+                self.perturbation_synergy = Some(syn);
+            }
+            GuiAction::ExportPerturbationSynergyCsvDialog => {
+                let syn = self
+                    .perturbation_synergy
+                    .clone()
+                    .unwrap_or_else(|| self.compute_active_synergy_screen());
+                let csv_text = format_perturbation_synergy_csv(&syn);
+                let default_name = format!(
+                    "{}_perturbation_synergy.csv",
+                    sanitize_filename_stem(&syn.dataset_name)
+                );
+                self.save_csv_dialog(&default_name, &csv_text, "Perturbation Synergy");
+                self.perturbation_synergy = Some(syn);
             }
             GuiAction::SaveSnapshotDialog => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -1542,63 +1733,13 @@ impl CausalAtlasApp {
                 }
 
                 if switch_tab {
-                    let rep = &self.reports[self.active_cohort_idx];
-                    let best_pw_id = self
-                        .kg
-                        .pathways
+                    let matched_all: Vec<String> = hit
+                        .matched_down
                         .iter()
-                        .max_by_key(|pw| {
-                            let has_node = |g: &str| {
-                                pw.members.iter().any(|m| m == g)
-                                    || pw.topology_edges.iter().any(|e| e.from == g || e.to == g)
-                            };
-                            let target_hits = hit
-                                .target_clamps
-                                .iter()
-                                .filter(|(g, _)| has_node(g))
-                                .count();
-                            let deg_hits = hit
-                                .matched_up
-                                .iter()
-                                .chain(hit.matched_down.iter())
-                                .filter(|g| has_node(g))
-                                .count();
-                            let rep_bonus = rep
-                                .canonical_pathways
-                                .iter()
-                                .position(|h| h.pathway_id == pw.id)
-                                .map(|pos| 100usize.saturating_sub(pos))
-                                .unwrap_or(0);
-                            (target_hits * 1000 + deg_hits * 100 + rep_bonus, pw.members.len())
-                        })
-                        .map(|pw| pw.id.clone());
-
-                    if let Some(pw_id) = best_pw_id {
-                        if let Some(idx) = rep
-                            .canonical_pathways
-                            .iter()
-                            .position(|h| h.pathway_id == pw_id)
-                        {
-                            self.selected_pathway_idx = idx;
-                            self.override_pathway_id = None;
-                        } else {
-                            self.override_pathway_id = Some(pw_id.clone());
-                        }
-                        self.active_tab = WorkbenchTab::PathwayAtlas;
-                        self.pathway_fit_pending = true;
-                        self.camera_anim_progress = 1.0;
-                        if let Some(pw_def) = self.kg.pathways.iter().find(|p| p.id == pw_id) {
-                            let focus = hit
-                                .target_clamps
-                                .iter()
-                                .map(|(g, _)| g)
-                                .chain(hit.matched_down.iter())
-                                .chain(hit.matched_up.iter())
-                                .find(|g| pw_def.members.iter().any(|m| m == *g))
-                                .cloned();
-                            self.selected_pathway_node = focus;
-                        }
-                    }
+                        .chain(hit.matched_up.iter())
+                        .cloned()
+                        .collect();
+                    self.focus_pathway_for_clamps(&hit.target_clamps, &matched_all);
                 }
 
                 let count = new_clamps.len();
@@ -1607,6 +1748,34 @@ impl CausalAtlasApp {
                 self.status_banner = format!(
                     "Applied Drug Rescue '{}' ({} MAP node clamps active)",
                     hit.perturbagen, count
+                );
+            }
+            GuiAction::ApplyPairDrugRescue {
+                pair_idx,
+                switch_tab,
+            } => {
+                let Some(pair) = self
+                    .perturbation_synergy
+                    .as_ref()
+                    .and_then(|s| s.pairs.get(pair_idx))
+                    .cloned()
+                else {
+                    return;
+                };
+                let mut new_clamps: BTreeMap<String, f64> = BTreeMap::new();
+                for (g, sgn) in &pair.combined_clamps {
+                    new_clamps.insert(g.clone(), f64::from((*sgn).clamp(-1, 1)));
+                }
+                if switch_tab {
+                    self.focus_pathway_for_clamps(&pair.combined_clamps, &[]);
+                }
+                let count = new_clamps.len();
+                let label = format!("{} + {}", pair.perturbagen_a, pair.perturbagen_b);
+                self.map_user_clamps = new_clamps;
+                self.active_drug_rescue_name = Some(label.clone());
+                self.status_banner = format!(
+                    "Applied Pair Drug Rescue '{}' ({} MAP clamps, {:.1}% DEG coverage)",
+                    label, count, pair.union_coverage_pct
                 );
             }
             GuiAction::RunPathwayRescueScreen => {
@@ -4972,7 +5141,7 @@ impl CausalAtlasApp {
     }
 
     fn render_comparison_perturb_tab(
-        &self,
+        &mut self,
         ui: &mut Ui,
         pal: &ScientificPalette,
         actions: &mut Vec<GuiAction>,
@@ -5106,7 +5275,7 @@ impl CausalAtlasApp {
                 egui::Layout::top_down(egui::Align::Min),
                 |right_ui| {
                     right_ui.set_max_width(right_w);
-                    let rep = &self.reports[self.active_cohort_idx];
+                    let rep_matches = self.reports[self.active_cohort_idx].perturbation_matches.clone();
                     let active = self.cohorts[self.active_cohort_idx].filter_active(
                         self.config.abs_log2fc_cutoff,
                         self.config.fdr_cutoff,
@@ -5118,7 +5287,42 @@ impl CausalAtlasApp {
                         .map(|(g, m)| (g.as_str(), m.log2_fc))
                         .collect();
 
-                    right_ui.heading("Perturbation Connectivity (SigCom LINCS Open Signatures)");
+                    right_ui.horizontal_wrapped(|ui| {
+                        ui.heading("Perturbation Connectivity (SigCom LINCS Open Signatures)");
+                        if ui
+                            .small_button("Synergy Screen")
+                            .on_hover_text("Screen pairwise Reverser combinations for complementary DEG coverage")
+                            .clicked()
+                        {
+                            actions.push(GuiAction::RunPerturbationSynergyScreen);
+                        }
+                        if ui.small_button("Synergy JSON").clicked() {
+                            actions.push(GuiAction::ExportPerturbationSynergyJsonDialog);
+                        }
+                        if ui.small_button("Synergy CSV").clicked() {
+                            actions.push(GuiAction::ExportPerturbationSynergyCsvDialog);
+                        }
+                    });
+                    right_ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Filter:").size(11.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.perturb_search)
+                                .desired_width(145.0)
+                                .hint_text("Compound / MoA / gene..."),
+                        );
+                        for (role, lbl) in [
+                            (PerturbRoleFilter::All, "All"),
+                            (PerturbRoleFilter::Reversers, "Reversers"),
+                            (PerturbRoleFilter::Mimickers, "Mimickers"),
+                        ] {
+                            if ui
+                                .selectable_label(self.perturb_role_filter == role, lbl)
+                                .clicked()
+                            {
+                                self.perturb_role_filter = role;
+                            }
+                        }
+                    });
                     right_ui.add(
                         egui::Label::new(
                             RichText::new(
@@ -5129,6 +5333,22 @@ impl CausalAtlasApp {
                         )
                         .wrap(),
                     );
+
+                    let q_lc = self.perturb_search.trim().to_ascii_lowercase();
+                    let filtered_matches: Vec<(usize, &ca_core::PerturbationHit)> = rep_matches
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| {
+                            self.perturb_role_filter.matches(p.connectivity_score)
+                                && (q_lc.is_empty()
+                                    || p.perturbagen.to_ascii_lowercase().contains(&q_lc)
+                                    || p.mechanism_of_action.to_ascii_lowercase().contains(&q_lc)
+                                    || p.matched_up
+                                        .iter()
+                                        .chain(p.matched_down.iter())
+                                        .any(|g| g.to_ascii_lowercase().contains(&q_lc)))
+                        })
+                        .collect();
 
                     // Allocate explicit responsive budgets across all 6 columns so none clip at 1600x1000.
                     let grid_avail = (right_w - 28.0 - 30.0).max(520.0);
@@ -5142,7 +5362,7 @@ impl CausalAtlasApp {
 
                     right_ui.push_id("perturb_scroll", |ui| {
                         egui::ScrollArea::both()
-                            .max_height((total_avail_h * 0.58).max(220.0))
+                            .max_height((total_avail_h * 0.44).max(175.0))
                             .show(ui, |ui| {
                                 egui::Grid::new("perturb_grid")
                                     .striped(true)
@@ -5175,7 +5395,7 @@ impl CausalAtlasApp {
                                         });
                                         ui.end_row();
 
-                                        for (idx, p) in rep.perturbation_matches.iter().enumerate() {
+                                        for (idx, p) in filtered_matches {
                                             let is_sel = self.selected_perturb_idx == idx;
                                             ui.vertical(|ui| {
                                                 ui.set_max_width(w_pert);
@@ -5350,7 +5570,7 @@ impl CausalAtlasApp {
                             });
                     });
 
-                    if let Some(sel_p) = rep.perturbation_matches.get(self.selected_perturb_idx) {
+                    if let Some(sel_p) = rep_matches.get(self.selected_perturb_idx) {
                         right_ui.add_space(6.0);
                         right_ui.group(|ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -5430,6 +5650,67 @@ impl CausalAtlasApp {
                                     }
                                 });
                             }
+                        });
+                    }
+
+                    if let Some(ref syn) = self.perturbation_synergy {
+                        right_ui.add_space(6.0);
+                        right_ui.group(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Top Complementary Reverser Pairs ({} reversers -> {} pairs, {} active DEGs)",
+                                    syn.candidate_reverser_count,
+                                    syn.pairs.len(),
+                                    syn.total_active_degs
+                                ))
+                                .strong()
+                                .size(11.5),
+                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("synergy_pairs_scroll")
+                                .max_height(110.0)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("synergy_pairs_grid")
+                                        .striped(true)
+                                        .num_columns(6)
+                                        .spacing([8.0, 3.0])
+                                        .show(ui, |ui| {
+                                            ui.strong("Pair (A + B)");
+                                            ui.strong("Union Cov");
+                                            ui.strong("+Gain");
+                                            ui.strong("Jaccard");
+                                            ui.strong("Synergy");
+                                            ui.strong("MAP");
+                                            ui.end_row();
+                                            for (p_idx, pair) in syn.pairs.iter().take(6).enumerate() {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} + {}",
+                                                        pair.perturbagen_a, pair.perturbagen_b
+                                                    ))
+                                                    .size(11.0),
+                                                );
+                                                ui.label(format!("{:.1}%", pair.union_coverage_pct));
+                                                ui.colored_label(
+                                                    pal.activated_strong,
+                                                    format!("+{:.1}%", pair.complementary_gain_pct),
+                                                );
+                                                ui.label(format!("{:.2}", pair.target_jaccard));
+                                                ui.label(format!("{:.1}", pair.synergy_score));
+                                                if ui
+                                                    .small_button("Clamp Pair")
+                                                    .on_hover_text("Apply combined MAP node clamps for both agents")
+                                                    .clicked()
+                                                {
+                                                    actions.push(GuiAction::ApplyPairDrugRescue {
+                                                        pair_idx: p_idx,
+                                                        switch_tab: true,
+                                                    });
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
                         });
                     }
                 },
@@ -5807,6 +6088,11 @@ impl CausalAtlasApp {
                 self.active_tab = WorkbenchTab::PathwayAtlas;
                 actions.push(GuiAction::RunPathwayRescueScreen);
             }
+            CaPaletteAction::RunPerturbationSynergyScreen => {
+                self.active_tab = WorkbenchTab::PhenotypeDrugMatch;
+                self.phenotype_subtab = PhenotypeDrugSubTab::ComparisonAndReversers;
+                actions.push(GuiAction::RunPerturbationSynergyScreen);
+            }
             CaPaletteAction::ToggleTheme => actions.push(GuiAction::TogglePalette),
             CaPaletteAction::ExportReportJson => actions.push(GuiAction::ExportJsonReportDialog),
             CaPaletteAction::ExportPathwaySvg => actions.push(GuiAction::ExportPathwaySvgDialog),
@@ -5815,6 +6101,12 @@ impl CausalAtlasApp {
             }
             CaPaletteAction::ExportRankDiffCsv => {
                 actions.push(GuiAction::ExportRankDiffCsvDialog);
+            }
+            CaPaletteAction::ExportPerturbationSynergyJson => {
+                actions.push(GuiAction::ExportPerturbationSynergyJsonDialog);
+            }
+            CaPaletteAction::ExportPerturbationSynergyCsv => {
+                actions.push(GuiAction::ExportPerturbationSynergyCsvDialog);
             }
             CaPaletteAction::ToggleAbout => actions.push(GuiAction::ToggleAbout),
         }
@@ -6854,6 +7146,17 @@ mod tests {
         assert!(
             app.pathway_rescue_screen.is_some(),
             "Ctrl+K Rescue Screen command should populate pathway_rescue_screen"
+        );
+
+        send_key(&mut app, egui::Key::K, true);
+        assert!(app.show_command_palette);
+        app.command_palette_query = "reverser synergy pairs".to_string();
+        send_key(&mut app, egui::Key::Enter, false);
+        assert!(!app.show_command_palette);
+        assert_eq!(app.active_tab, WorkbenchTab::PhenotypeDrugMatch);
+        assert!(
+            app.perturbation_synergy.is_some(),
+            "Ctrl+K Synergy Screen command should populate perturbation_synergy"
         );
 
         send_key(&mut app, egui::Key::K, true);

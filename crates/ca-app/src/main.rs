@@ -24,9 +24,11 @@ mod tui;
 
 use ca_core::{
     builtin_cohorts, compute_regulator_rank_diff, format_pathway_rescue_csv,
-    format_pathway_rescue_json, format_regulator_rank_diff_csv, format_regulator_rank_diff_json,
-    parse_expression_table, run_core_analysis, screen_pathway_clamps_in_kg,
-    seed_kb::build_seed_knowledge_graph, simulate_map, CoreAnalysisConfig,
+    format_pathway_rescue_json, format_perturbation_synergy_csv, format_perturbation_synergy_json,
+    format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table,
+    run_core_analysis, screen_pathway_clamps_in_kg, screen_perturbation_synergy,
+    seed_kb::build_seed_knowledge_graph, simulate_map, CoreAnalysisConfig, CoreAnalysisReport,
+    ExpressionDataset, KnowledgeGraph,
 };
 use ca_streams::{
     client::import_local_stream_file, run_batch_download_and_update, SqliteKnowledgeStore,
@@ -153,6 +155,63 @@ enum Commands {
         #[arg(long, default_value_t = 0.05)]
         fdr_cutoff: f64,
     },
+
+    /// Screen top candidate Reverser pairs for complementary DEG coverage & MAP clamp synergy
+    SynergyScreen {
+        /// Optional path to differential expression CSV/TSV (defaults to built-in cohort 0)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Number of top candidate Reversers to pair-screen
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+        /// Output JSON path for ranked pairwise perturbation synergy combinations
+        #[arg(long, default_value = "perturbation_synergy_screen.json")]
+        json_out: PathBuf,
+        /// Optional output CSV path for ranked pairwise perturbation synergy combinations
+        #[arg(long)]
+        csv_out: Option<PathBuf>,
+        /// Minimum |log2FC| cutoff
+        #[arg(long, default_value_t = 1.0)]
+        fc_cutoff: f64,
+        /// Maximum BH-FDR cutoff
+        #[arg(long, default_value_t = 0.05)]
+        fdr_cutoff: f64,
+    },
+}
+
+fn load_dataset_and_report(
+    store: &mut SqliteKnowledgeStore,
+    graph: &KnowledgeGraph,
+    input: Option<PathBuf>,
+    fc_cutoff: f64,
+    fdr_cutoff: f64,
+) -> Result<(ExpressionDataset, CoreAnalysisConfig, CoreAnalysisReport), Box<dyn std::error::Error>> {
+    let dataset = if let Some(in_path) = input {
+        let raw = std::fs::read_to_string(&in_path)?;
+        let name = in_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Input");
+        parse_expression_table(name, &raw)?
+    } else {
+        builtin_cohorts()
+            .into_iter()
+            .next()
+            .ok_or("No built-in expression cohorts available")?
+    };
+    let cfg = CoreAnalysisConfig {
+        abs_log2fc_cutoff: fc_cutoff,
+        fdr_cutoff,
+        ..CoreAnalysisConfig::default()
+    };
+    let report = if let Some(cached) = store.get_cached_analysis(&dataset, &cfg)? {
+        cached
+    } else {
+        let r = run_core_analysis(&dataset, graph, &cfg);
+        store.put_cached_analysis(&dataset, &cfg, &r)?;
+        r
+    };
+    Ok((dataset, cfg, report))
 }
 
 fn open_seeded_db(path: &PathBuf) -> Result<SqliteKnowledgeStore, Box<dyn std::error::Error>> {
@@ -724,34 +783,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fc_cutoff,
             fdr_cutoff,
         } => {
-            let store = open_seeded_db(&db_path)?;
+            let mut store = open_seeded_db(&db_path)?;
             let graph = store.load_knowledge_graph()?;
-            let dataset = if let Some(in_path) = input {
-                let raw = std::fs::read_to_string(&in_path)?;
-                let name = in_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Input");
-                parse_expression_table(name, &raw)?
-            } else {
-                builtin_cohorts()
-                    .into_iter()
-                    .next()
-                    .ok_or("No built-in expression cohorts available")?
-            };
-            let cfg = CoreAnalysisConfig {
-                abs_log2fc_cutoff: fc_cutoff,
-                fdr_cutoff,
-                ..CoreAnalysisConfig::default()
-            };
+            let (dataset, cfg, report) =
+                load_dataset_and_report(&mut store, &graph, input, fc_cutoff, fdr_cutoff)?;
             let active = dataset.filter_active(cfg.abs_log2fc_cutoff, cfg.fdr_cutoff, &graph);
-            let report = if let Some(cached) = store.get_cached_analysis(&dataset, &cfg)? {
-                cached
-            } else {
-                let r = run_core_analysis(&dataset, &graph, &cfg);
-                store.put_cached_analysis(&dataset, &cfg, &r)?;
-                r
-            };
             let pw_def = if let Some(ref pid) = pathway {
                 graph
                     .pathways
@@ -801,6 +837,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Saved Pathway Rescue Screen CSV -> {}", csv_path.display());
             }
         }
+        Commands::SynergyScreen {
+            input,
+            top,
+            json_out,
+            csv_out,
+            fc_cutoff,
+            fdr_cutoff,
+        } => {
+            let mut store = open_seeded_db(&db_path)?;
+            let graph = store.load_knowledge_graph()?;
+            let (dataset, cfg, report) =
+                load_dataset_and_report(&mut store, &graph, input, fc_cutoff, fdr_cutoff)?;
+            let active = dataset.filter_active(cfg.abs_log2fc_cutoff, cfg.fdr_cutoff, &graph);
+            let syn = screen_perturbation_synergy(&active, &report.perturbation_matches, top);
+            let json_txt = format_perturbation_synergy_json(&syn)?;
+            std::fs::write(&json_out, json_txt)?;
+            let top_pair = syn
+                .pairs
+                .first()
+                .map(|p| {
+                    format!(
+                        "{} + {} ({:.1}% cov, +{:.1}% gain)",
+                        p.perturbagen_a,
+                        p.perturbagen_b,
+                        p.union_coverage_pct,
+                        p.complementary_gain_pct
+                    )
+                })
+                .unwrap_or_else(|| "none".to_string());
+            println!(
+                "Saved Perturbation Synergy Screen ({} | {} reversers | {} pairs | top: {}) -> {}",
+                syn.dataset_name,
+                syn.candidate_reverser_count,
+                syn.pairs.len(),
+                top_pair,
+                json_out.display()
+            );
+            if let Some(csv_path) = csv_out {
+                std::fs::write(&csv_path, format_perturbation_synergy_csv(&syn))?;
+                println!("Saved Perturbation Synergy Screen CSV -> {}", csv_path.display());
+            }
+        }
     }
 
     Ok(())
@@ -840,5 +918,28 @@ mod tests {
             "DEFLATE PNG should be < 1.0 MB, got {} bytes",
             bytes.len()
         );
+    }
+
+    #[test]
+    fn cli_parses_synergy_screen_subcommand() {
+        let cli = Cli::try_parse_from([
+            "causal-atlas",
+            "synergy-screen",
+            "--top",
+            "6",
+            "--json-out",
+            "syn.json",
+            "--csv-out",
+            "syn.csv",
+        ])
+        .expect("synergy-screen CLI parses");
+        match cli.command {
+            Some(Commands::SynergyScreen { top, json_out, csv_out, .. }) => {
+                assert_eq!(top, 6);
+                assert_eq!(json_out, PathBuf::from("syn.json"));
+                assert_eq!(csv_out, Some(PathBuf::from("syn.csv")));
+            }
+            other => panic!("Unexpected command: {:?}", other),
+        }
     }
 }

@@ -634,6 +634,224 @@ pub fn format_regulator_rank_diff_csv(digest: &PerturbationRankDiffDigest) -> St
     out
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerturbationSynergyHit {
+    pub signature_a: String,
+    pub perturbagen_a: String,
+    pub signature_b: String,
+    pub perturbagen_b: String,
+    pub score_a: f64,
+    pub score_b: f64,
+    pub mean_connectivity_score: f64,
+    pub reversed_a_count: usize,
+    pub reversed_b_count: usize,
+    pub overlap_count: usize,
+    pub union_reversed_count: usize,
+    pub total_active_degs: usize,
+    pub union_coverage_pct: f64,
+    pub complementary_gain_pct: f64,
+    pub target_jaccard: f64,
+    pub synergy_score: f64,
+    pub combined_clamps: Vec<(String, i8)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerturbationSynergyReport {
+    pub schema_version: String,
+    pub dataset_name: String,
+    pub total_active_degs: usize,
+    pub candidate_reverser_count: usize,
+    pub pairs: Vec<PerturbationSynergyHit>,
+}
+
+fn reversed_deg_set(hit: &PerturbationHit, active: &ActiveDataset) -> BTreeSet<String> {
+    let mut rev = BTreeSet::new();
+    for g in &hit.matched_up {
+        if active.degs.get(g).is_some_and(|m| m.log2_fc < 0.0) {
+            rev.insert(g.clone());
+        }
+    }
+    for g in &hit.matched_down {
+        if active.degs.get(g).is_some_and(|m| m.log2_fc > 0.0) {
+            rev.insert(g.clone());
+        }
+    }
+    rev
+}
+
+/// Screens unordered pairs `(A, B)` among the top `top_k` candidate Reverser perturbagens
+/// (`connectivity_score <= -25.0`) for non-redundant complementary DEG reversal coverage
+/// and combined Pathway Atlas clamp synergy.
+pub fn screen_perturbation_synergy(
+    active: &ActiveDataset,
+    hits: &[PerturbationHit],
+    top_k: usize,
+) -> PerturbationSynergyReport {
+    let total_active_degs = active.degs.len();
+    let reversers: Vec<(&PerturbationHit, BTreeSet<String>)> = hits
+        .iter()
+        .filter(|h| h.connectivity_score <= -25.0)
+        .take(top_k.clamp(2, 24))
+        .map(|h| (h, reversed_deg_set(h, active)))
+        .collect();
+
+    let mut pairs = Vec::new();
+    if total_active_degs > 0 && reversers.len() >= 2 {
+        let denom = total_active_degs as f64;
+        for i in 0..reversers.len() {
+            for j in (i + 1)..reversers.len() {
+                let (ha, ref set_a) = reversers[i];
+                let (hb, ref set_b) = reversers[j];
+                let rev_a = set_a.len();
+                let rev_b = set_b.len();
+                let overlap = set_a.intersection(set_b).count();
+                let union_cnt = set_a.union(set_b).count();
+                if union_cnt == 0 {
+                    continue;
+                }
+                let gain_cnt = union_cnt.saturating_sub(rev_a.max(rev_b));
+                let union_coverage_pct = (union_cnt as f64 / denom) * 100.0;
+                let complementary_gain_pct = (gain_cnt as f64 / denom) * 100.0;
+                let target_jaccard = (overlap as f64) / (union_cnt as f64);
+                let mean_connectivity_score = 0.5 * (ha.connectivity_score + hb.connectivity_score);
+                let synergy_score =
+                    union_coverage_pct * (1.0 - 0.35 * target_jaccard) + 0.5 * complementary_gain_pct;
+
+                let mut clamp_map: BTreeMap<String, i8> = BTreeMap::new();
+                for (g, sgn) in ha.target_clamps.iter().chain(hb.target_clamps.iter()) {
+                    clamp_map.entry(g.clone()).or_insert((*sgn).clamp(-1, 1));
+                }
+
+                pairs.push(PerturbationSynergyHit {
+                    signature_a: ha.signature_id.clone(),
+                    perturbagen_a: ha.perturbagen.clone(),
+                    signature_b: hb.signature_id.clone(),
+                    perturbagen_b: hb.perturbagen.clone(),
+                    score_a: ha.connectivity_score,
+                    score_b: hb.connectivity_score,
+                    mean_connectivity_score,
+                    reversed_a_count: rev_a,
+                    reversed_b_count: rev_b,
+                    overlap_count: overlap,
+                    union_reversed_count: union_cnt,
+                    total_active_degs,
+                    union_coverage_pct,
+                    complementary_gain_pct,
+                    target_jaccard,
+                    synergy_score,
+                    combined_clamps: clamp_map.into_iter().collect(),
+                });
+            }
+        }
+    }
+
+    pairs.sort_by(|a, b| {
+        b.synergy_score
+            .total_cmp(&a.synergy_score)
+            .then_with(|| b.complementary_gain_pct.total_cmp(&a.complementary_gain_pct))
+            .then_with(|| a.signature_a.cmp(&b.signature_a))
+            .then_with(|| a.signature_b.cmp(&b.signature_b))
+    });
+
+    PerturbationSynergyReport {
+        schema_version: String::from("causal-atlas-synergy-screen/v1"),
+        dataset_name: active.name.clone(),
+        total_active_degs,
+        candidate_reverser_count: reversers.len(),
+        pairs,
+    }
+}
+
+/// Formats [`PerturbationSynergyReport`] as pretty-printed JSON.
+pub fn format_perturbation_synergy_json(report: &PerturbationSynergyReport) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(
+        out,
+        "  \"schema_version\": \"{}\",",
+        json_escape_ca(&report.schema_version)
+    );
+    let _ = writeln!(
+        out,
+        "  \"dataset_name\": \"{}\",",
+        json_escape_ca(&report.dataset_name)
+    );
+    let _ = writeln!(out, "  \"total_active_degs\": {},", report.total_active_degs);
+    let _ = writeln!(
+        out,
+        "  \"candidate_reverser_count\": {},",
+        report.candidate_reverser_count
+    );
+    let _ = writeln!(out, "  \"pairs\": [");
+    let n = report.pairs.len();
+    for (idx, p) in report.pairs.iter().enumerate() {
+        let comma = if idx + 1 < n { "," } else { "" };
+        let clamps_json: Vec<String> = p
+            .combined_clamps
+            .iter()
+            .map(|(g, s)| format!("[\"{}\", {}]", json_escape_ca(g), s))
+            .collect();
+        let _ = writeln!(
+            out,
+            "    {{\"signature_a\": \"{}\", \"perturbagen_a\": \"{}\", \"signature_b\": \"{}\", \"perturbagen_b\": \"{}\", \"score_a\": {:.2}, \"score_b\": {:.2}, \"mean_connectivity_score\": {:.2}, \"reversed_a_count\": {}, \"reversed_b_count\": {}, \"overlap_count\": {}, \"union_reversed_count\": {}, \"total_active_degs\": {}, \"union_coverage_pct\": {:.2}, \"complementary_gain_pct\": {:.2}, \"target_jaccard\": {:.4}, \"synergy_score\": {:.2}, \"combined_clamps\": [{}]}}{}",
+            json_escape_ca(&p.signature_a),
+            json_escape_ca(&p.perturbagen_a),
+            json_escape_ca(&p.signature_b),
+            json_escape_ca(&p.perturbagen_b),
+            p.score_a,
+            p.score_b,
+            p.mean_connectivity_score,
+            p.reversed_a_count,
+            p.reversed_b_count,
+            p.overlap_count,
+            p.union_reversed_count,
+            p.total_active_degs,
+            p.union_coverage_pct,
+            p.complementary_gain_pct,
+            p.target_jaccard,
+            p.synergy_score,
+            clamps_json.join(", "),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    Ok(out)
+}
+
+/// Formats [`PerturbationSynergyReport`] as a tidy CSV ledger.
+pub fn format_perturbation_synergy_csv(report: &PerturbationSynergyReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "rank,signature_a,perturbagen_a,signature_b,perturbagen_b,score_a,score_b,mean_connectivity_score,reversed_a_count,reversed_b_count,overlap_count,union_reversed_count,total_active_degs,union_coverage_pct,complementary_gain_pct,target_jaccard,synergy_score\n",
+    );
+    for (idx, p) in report.pairs.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "{},{},\"{}\",{},\"{}\",{:.2},{:.2},{:.2},{},{},{},{},{},{:.2},{:.2},{:.4},{:.2}",
+            idx + 1,
+            p.signature_a,
+            p.perturbagen_a.replace('"', "\"\""),
+            p.signature_b,
+            p.perturbagen_b.replace('"', "\"\""),
+            p.score_a,
+            p.score_b,
+            p.mean_connectivity_score,
+            p.reversed_a_count,
+            p.reversed_b_count,
+            p.overlap_count,
+            p.union_reversed_count,
+            p.total_active_degs,
+            p.union_coverage_pct,
+            p.complementary_gain_pct,
+            p.target_jaccard,
+            p.synergy_score,
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,5 +1033,27 @@ mod tests {
             "regulator_id,kind,status,rank_a,rank_b,rank_shift,z_a,z_b,delta_z,fdr_a,fdr_b,direction_flip\n"
         ));
         assert!(csv.lines().count() >= 2);
+    }
+
+    #[test]
+    fn perturbation_synergy_screen_ranks_complementary_reversers_and_formats_outputs() {
+        let kg = build_seed_knowledge_graph();
+        let cfg = CoreAnalysisConfig::default();
+        let cohorts = builtin_cohorts();
+        let active = cohorts[0].filter_active(cfg.abs_log2fc_cutoff, cfg.fdr_cutoff, &kg);
+        let hits = run_perturbation_match(&active, &kg);
+        let syn = screen_perturbation_synergy(&active, &hits, 8);
+
+        assert_eq!(syn.schema_version, "causal-atlas-synergy-screen/v1");
+        assert!(syn.candidate_reverser_count >= 2);
+        assert!(!syn.pairs.is_empty());
+        assert!(syn.pairs[0].synergy_score >= syn.pairs.last().unwrap().synergy_score);
+        assert!(syn.pairs[0].union_coverage_pct > 0.0);
+
+        let json = format_perturbation_synergy_json(&syn).expect("synergy json");
+        assert!(json.contains("causal-atlas-synergy-screen/v1"));
+        let csv = format_perturbation_synergy_csv(&syn);
+        assert!(csv.starts_with("rank,signature_a,perturbagen_a"));
+        assert_eq!(csv.lines().count(), syn.pairs.len() + 1);
     }
 }
