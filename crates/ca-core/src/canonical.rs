@@ -590,6 +590,305 @@ pub fn format_pathway_rescue_csv(report: &PathwayRescueScreenReport) -> String {
     out
 }
 
+/// Pairwise gene-set overlap and directional concordance edge between two enriched canonical pathways.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathwayCrosstalkEdge {
+    pub pathway_a_id: String,
+    pub pathway_a_name: String,
+    pub pathway_b_id: String,
+    pub pathway_b_name: String,
+    pub shared_total_genes: usize,
+    pub shared_active_degs: Vec<String>,
+    pub jaccard_all_genes: f64,
+    pub jaccard_active_degs: f64,
+    pub overlap_coeff_active_degs: f64,
+    pub z_concordance: String,
+}
+
+/// Cross-pathway bridge / hub gene shared by multiple enriched canonical pathways.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrosstalkHubGene {
+    pub gene_symbol: String,
+    pub pathway_count: usize,
+    pub is_active_deg: bool,
+    pub log2_fc: Option<f64>,
+    pub pathway_ids: Vec<String>,
+}
+
+/// Complete Canonical Pathway Crosstalk & Jaccard Overlap Audit report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathwayCrosstalkReport {
+    pub schema_version: String,
+    pub dataset_name: String,
+    pub pathways_analyzed: usize,
+    pub min_jaccard: f64,
+    pub edge_count: usize,
+    pub mean_active_jaccard: f64,
+    pub edges: Vec<PathwayCrosstalkEdge>,
+    pub hub_genes: Vec<CrosstalkHubGene>,
+}
+
+/// Computes pairwise canonical pathway crosstalk (all-gene Jaccard, active-DEG Jaccard,
+/// Szymkiewicz-Simpson overlap coefficient, activation-Z directional concordance, and
+/// multi-pathway bridge hub genes) over all enriched pathways in `hits` (or up to `max_pathways`).
+pub fn compute_pathway_crosstalk(
+    hits: &[CanonicalPathwayHit],
+    active: &ActiveDataset,
+    kg: &KnowledgeGraph,
+    min_jaccard: f64,
+) -> PathwayCrosstalkReport {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let pw_lookup: BTreeMap<&str, &PathwayDef> =
+        kg.pathways.iter().map(|p| (p.id.as_str(), p)).collect();
+
+    let mut all_sets: Vec<BTreeSet<String>> = Vec::with_capacity(hits.len());
+    let mut deg_sets: Vec<BTreeSet<String>> = Vec::with_capacity(hits.len());
+    let mut gene_to_pathways: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for h in hits {
+        let mut all_g = BTreeSet::new();
+        if let Some(pw) = pw_lookup.get(h.pathway_id.as_str()) {
+            for m in &pw.members {
+                all_g.insert(m.clone());
+            }
+        }
+        let mut deg_g = BTreeSet::new();
+        for g in h.upregulated_genes.iter().chain(h.downregulated_genes.iter()) {
+            deg_g.insert(g.clone());
+            all_g.insert(g.clone());
+            gene_to_pathways
+                .entry(g.clone())
+                .or_default()
+                .push(h.pathway_id.clone());
+        }
+        all_sets.push(all_g);
+        deg_sets.push(deg_g);
+    }
+
+    let mut edges = Vec::new();
+    let min_j = min_jaccard.clamp(0.0, 1.0);
+
+    for i in 0..hits.len() {
+        for j in (i + 1)..hits.len() {
+            let shared_all = all_sets[i].intersection(&all_sets[j]).count();
+            let union_all = all_sets[i].union(&all_sets[j]).count();
+            let shared_degs: Vec<String> = deg_sets[i]
+                .intersection(&deg_sets[j])
+                .cloned()
+                .collect();
+            let union_degs = deg_sets[i].union(&deg_sets[j]).count();
+            let min_deg_card = deg_sets[i].len().min(deg_sets[j].len());
+
+            if shared_all == 0 && shared_degs.is_empty() {
+                continue;
+            }
+
+            let jaccard_all = if union_all > 0 {
+                (shared_all as f64) / (union_all as f64)
+            } else {
+                0.0
+            };
+            let jaccard_deg = if union_degs > 0 {
+                (shared_degs.len() as f64) / (union_degs as f64)
+            } else {
+                0.0
+            };
+            let overlap_deg = if min_deg_card > 0 {
+                (shared_degs.len() as f64) / (min_deg_card as f64)
+            } else {
+                0.0
+            };
+
+            if jaccard_deg < min_j && jaccard_all < min_j {
+                continue;
+            }
+
+            let z_concordance = match (hits[i].activation_z, hits[j].activation_z) {
+                (Some(za), Some(zb)) if za.abs() >= 1.0 && zb.abs() >= 1.0 => {
+                    if za * zb > 0.0 {
+                        "Concordant".to_string()
+                    } else {
+                        "Opposing".to_string()
+                    }
+                }
+                _ => "Neutral".to_string(),
+            };
+
+            edges.push(PathwayCrosstalkEdge {
+                pathway_a_id: hits[i].pathway_id.clone(),
+                pathway_a_name: hits[i].pathway_name.clone(),
+                pathway_b_id: hits[j].pathway_id.clone(),
+                pathway_b_name: hits[j].pathway_name.clone(),
+                shared_total_genes: shared_all,
+                shared_active_degs: shared_degs,
+                jaccard_all_genes: jaccard_all,
+                jaccard_active_degs: jaccard_deg,
+                overlap_coeff_active_degs: overlap_deg,
+                z_concordance,
+            });
+        }
+    }
+
+    edges.sort_by(|a, b| {
+        b.jaccard_active_degs
+            .partial_cmp(&a.jaccard_active_degs)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.shared_active_degs.len().cmp(&a.shared_active_degs.len()))
+            .then_with(|| a.pathway_a_id.cmp(&b.pathway_a_id))
+            .then_with(|| a.pathway_b_id.cmp(&b.pathway_b_id))
+    });
+
+    let mean_active_jaccard = if edges.is_empty() {
+        0.0
+    } else {
+        edges.iter().map(|e| e.jaccard_active_degs).sum::<f64>() / (edges.len() as f64)
+    };
+
+    let mut hub_genes: Vec<CrosstalkHubGene> = gene_to_pathways
+        .into_iter()
+        .filter(|(_, pws)| pws.len() >= 2)
+        .map(|(gene, mut pws)| {
+            pws.sort();
+            pws.dedup();
+            let meas = active.degs.get(&gene);
+            CrosstalkHubGene {
+                gene_symbol: gene,
+                pathway_count: pws.len(),
+                is_active_deg: meas.is_some(),
+                log2_fc: meas.map(|m| m.log2_fc),
+                pathway_ids: pws,
+            }
+        })
+        .collect();
+
+    hub_genes.sort_by(|a, b| {
+        b.pathway_count
+            .cmp(&a.pathway_count)
+            .then_with(|| a.gene_symbol.cmp(&b.gene_symbol))
+    });
+
+    PathwayCrosstalkReport {
+        schema_version: "causal-atlas-pathway-crosstalk/v1".to_string(),
+        dataset_name: active.name.clone(),
+        pathways_analyzed: hits.len(),
+        min_jaccard: min_j,
+        edge_count: edges.len(),
+        mean_active_jaccard,
+        edges,
+        hub_genes,
+    }
+}
+
+/// Formats a [`PathwayCrosstalkReport`] as pretty-printed JSON.
+pub fn format_pathway_crosstalk_json(report: &PathwayCrosstalkReport) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(
+        out,
+        "  \"schema_version\": \"{}\",",
+        json_escape_canonical(&report.schema_version)
+    );
+    let _ = writeln!(
+        out,
+        "  \"dataset_name\": \"{}\",",
+        json_escape_canonical(&report.dataset_name)
+    );
+    let _ = writeln!(out, "  \"pathways_analyzed\": {},", report.pathways_analyzed);
+    let _ = writeln!(out, "  \"min_jaccard\": {:.4},", report.min_jaccard);
+    let _ = writeln!(out, "  \"edge_count\": {},", report.edge_count);
+    let mean_j = if report.mean_active_jaccard.is_finite() {
+        report.mean_active_jaccard
+    } else {
+        0.0
+    };
+    let _ = writeln!(out, "  \"mean_active_jaccard\": {mean_j:.6},");
+    let _ = writeln!(out, "  \"edges\": [");
+    let n_edges = report.edges.len();
+    for (idx, e) in report.edges.iter().enumerate() {
+        let comma = if idx + 1 < n_edges { "," } else { "" };
+        let degs_json: Vec<String> = e
+            .shared_active_degs
+            .iter()
+            .map(|g| format!("\"{}\"", json_escape_canonical(g)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "    {{\"pathway_a_id\": \"{}\", \"pathway_a_name\": \"{}\", \"pathway_b_id\": \"{}\", \"pathway_b_name\": \"{}\", \"shared_total_genes\": {}, \"shared_active_degs\": [{}], \"jaccard_all_genes\": {:.6}, \"jaccard_active_degs\": {:.6}, \"overlap_coeff_active_degs\": {:.6}, \"z_concordance\": \"{}\"}}{}",
+            json_escape_canonical(&e.pathway_a_id),
+            json_escape_canonical(&e.pathway_a_name),
+            json_escape_canonical(&e.pathway_b_id),
+            json_escape_canonical(&e.pathway_b_name),
+            e.shared_total_genes,
+            degs_json.join(", "),
+            e.jaccard_all_genes,
+            e.jaccard_active_degs,
+            e.overlap_coeff_active_degs,
+            json_escape_canonical(&e.z_concordance),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ],");
+    let _ = writeln!(out, "  \"hub_genes\": [");
+    let n_hubs = report.hub_genes.len();
+    for (idx, h) in report.hub_genes.iter().enumerate() {
+        let comma = if idx + 1 < n_hubs { "," } else { "" };
+        let lfc_str = match h.log2_fc {
+            Some(v) if v.is_finite() => format!("{v:.6}"),
+            _ => "null".to_string(),
+        };
+        let pws_json: Vec<String> = h
+            .pathway_ids
+            .iter()
+            .map(|p| format!("\"{}\"", json_escape_canonical(p)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "    {{\"gene_symbol\": \"{}\", \"pathway_count\": {}, \"is_active_deg\": {}, \"log2_fc\": {}, \"pathway_ids\": [{}]}}{}",
+            json_escape_canonical(&h.gene_symbol),
+            h.pathway_count,
+            h.is_active_deg,
+            lfc_str,
+            pws_json.join(", "),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    Ok(out)
+}
+
+/// Formats [`PathwayCrosstalkReport`] edges as RFC 4180 CSV.
+pub fn format_pathway_crosstalk_csv(report: &PathwayCrosstalkReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "rank,pathway_a_id,pathway_a_name,pathway_b_id,pathway_b_name,shared_total_genes,shared_active_deg_count,jaccard_all_genes,jaccard_active_degs,overlap_coeff_active_degs,z_concordance,shared_active_degs\n",
+    );
+    for (idx, e) in report.edges.iter().enumerate() {
+        let a_esc = format!("\"{}\"", e.pathway_a_name.replace('"', "\"\""));
+        let b_esc = format!("\"{}\"", e.pathway_b_name.replace('"', "\"\""));
+        let degs_esc = format!("\"{}\"", e.shared_active_degs.join(";"));
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{},{}",
+            idx + 1,
+            e.pathway_a_id,
+            a_esc,
+            e.pathway_b_id,
+            b_esc,
+            e.shared_total_genes,
+            e.shared_active_degs.len(),
+            e.jaccard_all_genes,
+            e.jaccard_active_degs,
+            e.overlap_coeff_active_degs,
+            e.z_concordance,
+            degs_esc,
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +1063,34 @@ mod tests {
         let csv = format_pathway_rescue_csv(&screen);
         assert!(csv.starts_with("rank,pathway_id,node_id,recommended_clamp"));
         assert_eq!(csv.lines().count(), screen.targets.len() + 1);
+    }
+
+    #[test]
+    fn pathway_crosstalk_computes_bounded_jaccard_hub_genes_and_exports() {
+        let kg = crate::seed_kb::build_seed_knowledge_graph();
+        let cohorts = crate::dataset::builtin_cohorts();
+        let active = cohorts[0].filter_active(1.0, 0.05, &kg);
+        let hits = run_canonical_pathways(&active, &kg);
+        let report = compute_pathway_crosstalk(&hits, &active, &kg, 0.05);
+
+        assert_eq!(report.schema_version, "causal-atlas-pathway-crosstalk/v1");
+        assert_eq!(report.pathways_analyzed, hits.len());
+        assert_eq!(report.edge_count, report.edges.len());
+        assert!(!report.edges.is_empty());
+        assert!(!report.hub_genes.is_empty());
+
+        for e in &report.edges {
+            assert!((0.0..=1.0).contains(&e.jaccard_all_genes));
+            assert!((0.0..=1.0).contains(&e.jaccard_active_degs));
+            assert!((0.0..=1.0).contains(&e.overlap_coeff_active_degs));
+            assert!(e.overlap_coeff_active_degs + 1e-12 >= e.jaccard_active_degs);
+        }
+        assert!(report.hub_genes[0].pathway_count >= 2);
+
+        let json = format_pathway_crosstalk_json(&report).expect("crosstalk JSON");
+        assert!(json.contains("causal-atlas-pathway-crosstalk/v1"));
+        let csv = format_pathway_crosstalk_csv(&report);
+        assert!(csv.starts_with("rank,pathway_a_id,pathway_a_name,pathway_b_id"));
+        assert_eq!(csv.lines().count(), report.edges.len() + 1);
     }
 }

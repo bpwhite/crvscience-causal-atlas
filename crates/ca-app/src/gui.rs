@@ -22,9 +22,10 @@ use crate::theme::{
     lerp_color, EdgeObstacle, ScientificPalette, WorkbenchPaletteMode,
 };
 use ca_core::{
-    build_cellgemma_prompt, build_mechanistic_network, builtin_cohorts,
+    build_cellgemma_prompt, build_mechanistic_network, builtin_cohorts, compute_pathway_crosstalk,
     compute_pathway_world_layout_cached, compute_regulator_rank_diff, compute_tiered_causal_layout,
-    derive_baseline_genes_from_dataset, format_perturbation_synergy_csv,
+    derive_baseline_genes_from_dataset, format_pathway_crosstalk_csv,
+    format_pathway_crosstalk_json, format_perturbation_synergy_csv,
     format_perturbation_synergy_json, format_regulator_rank_diff_csv,
     format_regulator_rank_diff_json, parse_expression_table, prediction_to_expression_dataset,
     recompute_and_cache_pathway_layout, run_comparison_analysis, run_core_analysis,
@@ -324,6 +325,8 @@ enum GuiAction {
     RunPerturbationSynergyScreen,
     ExportPerturbationSynergyJsonDialog,
     ExportPerturbationSynergyCsvDialog,
+    ExportPathwayCrosstalkJsonDialog,
+    ExportPathwayCrosstalkCsvDialog,
     ImportCellGemmaDialog,
     RunCellGemmaPredict,
     LoadCellGemmaAsCohort(String),
@@ -351,6 +354,8 @@ enum CaPaletteAction {
     ExportRankDiffCsv,
     ExportPerturbationSynergyJson,
     ExportPerturbationSynergyCsv,
+    ExportPathwayCrosstalkJson,
+    ExportPathwayCrosstalkCsv,
     TabCellGemmaStudio,
     ImportCellGemmaFile,
     ToggleAbout,
@@ -497,6 +502,20 @@ const CA_PALETTE_COMMANDS: &[CaPaletteCommand] = &[
         hotkey: "",
         keywords: "export perturbation synergy combination reverser csv",
         action: CaPaletteAction::ExportPerturbationSynergyCsv,
+    },
+    CaPaletteCommand {
+        label: "Export Pathway Crosstalk & Jaccard Overlap Audit (JSON)",
+        category: "Export",
+        hotkey: "",
+        keywords: "export pathway crosstalk jaccard overlap hub genes json",
+        action: CaPaletteAction::ExportPathwayCrosstalkJson,
+    },
+    CaPaletteCommand {
+        label: "Export Pathway Crosstalk & Jaccard Overlap Audit (CSV)",
+        category: "Export",
+        hotkey: "",
+        keywords: "export pathway crosstalk jaccard overlap hub genes csv",
+        action: CaPaletteAction::ExportPathwayCrosstalkCsv,
     },
     CaPaletteCommand {
         label: "CellGemma: Open Perturbation Studio",
@@ -1513,6 +1532,62 @@ impl CausalAtlasApp {
                 );
                 self.save_csv_dialog(&default_name, &csv_text, "Perturbation Synergy");
                 self.perturbation_synergy = Some(syn);
+            }
+            GuiAction::ExportPathwayCrosstalkJsonDialog => {
+                let active = self.cohorts[self.active_cohort_idx].filter_active(
+                    self.config.abs_log2fc_cutoff,
+                    self.config.fdr_cutoff,
+                    &self.kg,
+                );
+                let ct = compute_pathway_crosstalk(
+                    &self.reports[self.active_cohort_idx].canonical_pathways,
+                    &active,
+                    &self.kg,
+                    0.05,
+                );
+                let default_name = format!(
+                    "{}_pathway_crosstalk.json",
+                    sanitize_filename_stem(&ct.dataset_name)
+                );
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON Pathway Crosstalk", &["json"])
+                    .set_file_name(&default_name)
+                    .save_file()
+                {
+                    match format_pathway_crosstalk_json(&ct)
+                        .and_then(|txt| std::fs::write(&path, txt).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => {
+                            self.status_banner = format!(
+                                "Exported Pathway Crosstalk JSON ({} edges, {} hub genes, mean active J={:.3}) to {}",
+                                ct.edge_count,
+                                ct.hub_genes.len(),
+                                ct.mean_active_jaccard,
+                                path.display()
+                            );
+                        }
+                        Err(e) => self.status_banner = format!("Crosstalk JSON export error: {e}"),
+                    }
+                }
+            }
+            GuiAction::ExportPathwayCrosstalkCsvDialog => {
+                let active = self.cohorts[self.active_cohort_idx].filter_active(
+                    self.config.abs_log2fc_cutoff,
+                    self.config.fdr_cutoff,
+                    &self.kg,
+                );
+                let ct = compute_pathway_crosstalk(
+                    &self.reports[self.active_cohort_idx].canonical_pathways,
+                    &active,
+                    &self.kg,
+                    0.05,
+                );
+                let csv_text = format_pathway_crosstalk_csv(&ct);
+                let default_name = format!(
+                    "{}_pathway_crosstalk.csv",
+                    sanitize_filename_stem(&ct.dataset_name)
+                );
+                self.save_csv_dialog(&default_name, &csv_text, "Pathway Crosstalk");
             }
             GuiAction::SaveSnapshotDialog => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -6711,6 +6786,12 @@ impl CausalAtlasApp {
             }
             CaPaletteAction::ExportPerturbationSynergyCsv => {
                 actions.push(GuiAction::ExportPerturbationSynergyCsvDialog);
+            }
+            CaPaletteAction::ExportPathwayCrosstalkJson => {
+                actions.push(GuiAction::ExportPathwayCrosstalkJsonDialog);
+            }
+            CaPaletteAction::ExportPathwayCrosstalkCsv => {
+                actions.push(GuiAction::ExportPathwayCrosstalkCsvDialog);
             }
             CaPaletteAction::TabCellGemmaStudio => {
                 self.active_tab = WorkbenchTab::PhenotypeDrugMatch;

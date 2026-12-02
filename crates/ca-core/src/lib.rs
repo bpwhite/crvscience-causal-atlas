@@ -46,9 +46,11 @@ pub mod ura;
 use serde::{Deserialize, Serialize};
 
 pub use canonical::{
+    compute_pathway_crosstalk, format_pathway_crosstalk_csv, format_pathway_crosstalk_json,
     format_pathway_rescue_csv, format_pathway_rescue_json, run_canonical_pathways,
     screen_pathway_clamps_in_kg, simulate_map, simulate_map_in_kg, CanonicalPathwayHit,
-    MapNodeState, MapSimulationResult, PathwayRescueScreenReport, PathwayRescueTarget,
+    CrosstalkHubGene, MapNodeState, MapSimulationResult, PathwayCrosstalkEdge,
+    PathwayCrosstalkReport, PathwayRescueScreenReport, PathwayRescueTarget,
 };
 pub use cellgemma::{
     build_cellgemma_prompt, derive_baseline_genes_from_dataset, merge_stage2_log2fc,

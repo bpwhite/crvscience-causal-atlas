@@ -23,15 +23,15 @@ mod theme;
 mod tui;
 
 use ca_core::{
-    build_cellgemma_prompt, builtin_cohorts, compute_regulator_rank_diff,
-    derive_baseline_genes_from_dataset, format_pathway_rescue_csv, format_pathway_rescue_json,
+    build_cellgemma_prompt, builtin_cohorts, compute_pathway_crosstalk,
+    compute_regulator_rank_diff, derive_baseline_genes_from_dataset, format_pathway_crosstalk_csv,
+    format_pathway_crosstalk_json, format_pathway_rescue_csv, format_pathway_rescue_json,
     format_perturbation_synergy_csv, format_perturbation_synergy_json,
     format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table,
-    prediction_to_expression_dataset, run_core_analysis,
-    screen_pathway_clamps_in_kg, screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph,
-    simulate_map, CellGemmaPerturbationSpec, CellGemmaPromptInput, CoreAnalysisConfig,
-    CoreAnalysisReport, ExpressionDataset, KnowledgeGraph, PerturbationKind,
-    DEFAULT_CELLGEMMA_MODEL_ID,
+    prediction_to_expression_dataset, run_core_analysis, screen_pathway_clamps_in_kg,
+    screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph, simulate_map,
+    CellGemmaPerturbationSpec, CellGemmaPromptInput, CoreAnalysisConfig, CoreAnalysisReport,
+    ExpressionDataset, KnowledgeGraph, PerturbationKind, DEFAULT_CELLGEMMA_MODEL_ID,
 };
 use ca_streams::{
     client::import_local_stream_file, import_cellgemma_file, predict_cellgemma_cached,
@@ -173,6 +173,28 @@ enum Commands {
         #[arg(long, default_value = "perturbation_synergy_screen.json")]
         json_out: PathBuf,
         /// Optional output CSV path for ranked pairwise perturbation synergy combinations
+        #[arg(long)]
+        csv_out: Option<PathBuf>,
+        /// Minimum |log2FC| cutoff
+        #[arg(long, default_value_t = 1.0)]
+        fc_cutoff: f64,
+        /// Maximum BH-FDR cutoff
+        #[arg(long, default_value_t = 0.05)]
+        fdr_cutoff: f64,
+    },
+
+    /// Compute canonical pathway crosstalk Jaccard overlap network & bridge hub genes
+    Crosstalk {
+        /// Optional path to differential expression CSV/TSV (defaults to built-in cohort 0)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Minimum Jaccard similarity (0.0..=1.0) to include a pathway crosstalk edge
+        #[arg(long, default_value_t = 0.05)]
+        min_jaccard: f64,
+        /// Output JSON path for pathway crosstalk & hub-gene audit
+        #[arg(long, default_value = "pathway_crosstalk.json")]
+        json_out: PathBuf,
+        /// Optional output CSV path for pairwise pathway crosstalk edges
         #[arg(long)]
         csv_out: Option<PathBuf>,
         /// Minimum |log2FC| cutoff
@@ -1040,6 +1062,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Saved Perturbation Synergy Screen CSV -> {}", csv_path.display());
             }
         }
+        Commands::Crosstalk {
+            input,
+            min_jaccard,
+            json_out,
+            csv_out,
+            fc_cutoff,
+            fdr_cutoff,
+        } => {
+            let mut store = open_seeded_db(&db_path)?;
+            let graph = store.load_knowledge_graph()?;
+            let (dataset, cfg, report) =
+                load_dataset_and_report(&mut store, &graph, input, fc_cutoff, fdr_cutoff)?;
+            let active = dataset.filter_active(cfg.abs_log2fc_cutoff, cfg.fdr_cutoff, &graph);
+            let ct = compute_pathway_crosstalk(
+                &report.canonical_pathways,
+                &active,
+                &graph,
+                min_jaccard,
+            );
+            let json_txt = format_pathway_crosstalk_json(&ct)?;
+            std::fs::write(&json_out, json_txt)?;
+            let top_hub = ct
+                .hub_genes
+                .first()
+                .map(|h| format!("{} ({} pathways)", h.gene_symbol, h.pathway_count))
+                .unwrap_or_else(|| "none".to_string());
+            println!(
+                "Saved Pathway Crosstalk Audit ({} | {} pathways | {} edges | mean active Jaccard {:.3} | top hub: {}) -> {}",
+                ct.dataset_name,
+                ct.pathways_analyzed,
+                ct.edge_count,
+                ct.mean_active_jaccard,
+                top_hub,
+                json_out.display()
+            );
+            if let Some(csv_path) = csv_out {
+                std::fs::write(&csv_path, format_pathway_crosstalk_csv(&ct))?;
+                println!("Saved Pathway Crosstalk CSV -> {}", csv_path.display());
+            }
+        }
         Commands::Cellgemma { action } => {
             let mut store = open_seeded_db(&db_path)?;
             match action {
@@ -1409,5 +1471,33 @@ mod tests {
             },
         );
         assert!(rep.summary.active_genes >= 10);
+    }
+
+    #[test]
+    fn cli_crosstalk_subcommand_parses_flags() {
+        let parsed = Cli::try_parse_from([
+            "causal-atlas",
+            "crosstalk",
+            "--min-jaccard",
+            "0.12",
+            "--json-out",
+            "ct.json",
+            "--csv-out",
+            "ct.csv",
+        ])
+        .expect("crosstalk CLI parses");
+        match parsed.command {
+            Some(Commands::Crosstalk {
+                min_jaccard,
+                json_out,
+                csv_out,
+                ..
+            }) => {
+                assert!((min_jaccard - 0.12).abs() < 1e-9);
+                assert_eq!(json_out, PathBuf::from("ct.json"));
+                assert_eq!(csv_out, Some(PathBuf::from("ct.csv")));
+            }
+            other => panic!("Unexpected parsed command: {other:?}"),
+        }
     }
 }
