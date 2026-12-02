@@ -17,9 +17,9 @@
 
 use crate::StreamError;
 use ca_core::{
-    CausalEdge, CoreAnalysisConfig, CoreAnalysisReport, EdgeClass, EdgeSign, EntityKind,
-    EntityNode, ExpressionDataset, KnowledgeGraph, PathwayDef, PerturbationSignature,
-    SubcellularLocation,
+    prediction_to_perturbation_signature, CausalEdge, CellGemmaPrediction, CoreAnalysisConfig,
+    CoreAnalysisReport, EdgeClass, EdgeSign, EntityKind, EntityNode, ExpressionDataset,
+    KnowledgeGraph, PathwayDef, PerturbationSignature, SubcellularLocation,
 };
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -44,6 +44,8 @@ pub struct SqliteCacheStats {
     pub cached_signatures: usize,
     pub synced_streams: usize,
     pub cached_analysis_reports: usize,
+    #[serde(default)]
+    pub cached_cellgemma_predictions: usize,
     pub kg_revision_hash: String,
 }
 
@@ -208,7 +210,18 @@ impl SqliteKnowledgeStore {
                      dataset_name TEXT NOT NULL,
                      computed_at_unix INTEGER NOT NULL,
                      report_gzip BLOB NOT NULL
-                 );",
+                 );
+
+                 CREATE TABLE IF NOT EXISTS cellgemma_predictions (
+                     prediction_id TEXT PRIMARY KEY,
+                     request_hash TEXT NOT NULL,
+                     model_id TEXT NOT NULL,
+                     perturbagen TEXT NOT NULL,
+                     cell_context TEXT NOT NULL,
+                     created_at_unix INTEGER NOT NULL,
+                     prediction_json TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_cellgemma_hash ON cellgemma_predictions(request_hash);",
             )
             .map_err(|e| StreamError::Database(e.to_string()))?;
         Ok(())
@@ -745,8 +758,183 @@ impl SqliteKnowledgeStore {
             cached_signatures: count_of("SELECT COUNT(*) FROM perturbation_signatures")?,
             synced_streams: count_of("SELECT COUNT(*) FROM stream_sync_meta")?,
             cached_analysis_reports: count_of("SELECT COUNT(*) FROM analysis_result_cache")?,
+            cached_cellgemma_predictions: count_of(
+                "SELECT COUNT(*) FROM cellgemma_predictions",
+            )?,
             kg_revision_hash: self.kg_revision().chars().take(12).collect(),
         })
+    }
+
+    /// Persists a [`CellGemmaPrediction`] in SQLite WAL and optionally registers it as a
+    /// `PerturbationSignature` inside `perturbation_signatures`.
+    pub fn put_cellgemma_prediction(
+        &mut self,
+        request_hash: &str,
+        pred: &CellGemmaPrediction,
+        register_signature: bool,
+    ) -> Result<(), StreamError> {
+        let pred_json = serde_json::to_string(pred)?;
+        let now = unix_now() as i64;
+        let created_ts = if pred.created_at_unix > 0 {
+            pred.created_at_unix as i64
+        } else {
+            now
+        };
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| StreamError::Database(e.to_string()))?;
+        {
+            tx.execute(
+                "INSERT INTO cellgemma_predictions (
+                    prediction_id, request_hash, model_id, perturbagen, cell_context,
+                    created_at_unix, prediction_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(prediction_id) DO UPDATE SET
+                    request_hash = excluded.request_hash,
+                    model_id = excluded.model_id,
+                    perturbagen = excluded.perturbagen,
+                    cell_context = excluded.cell_context,
+                    created_at_unix = excluded.created_at_unix,
+                    prediction_json = excluded.prediction_json",
+                params![
+                    pred.prediction_id,
+                    request_hash,
+                    pred.model_id,
+                    pred.spec.perturbagen,
+                    pred.spec.cell_context,
+                    created_ts,
+                    pred_json
+                ],
+            )
+            .map_err(|e| StreamError::Database(e.to_string()))?;
+
+            if register_signature {
+                let sig = prediction_to_perturbation_signature(pred, 150);
+                let sj = serde_json::to_string(&sig)?;
+                tx.execute(
+                    "INSERT INTO perturbation_signatures (id, signature_json)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(id) DO UPDATE SET signature_json = excluded.signature_json",
+                    params![sig.id, sj],
+                )
+                .map_err(|e| StreamError::Database(e.to_string()))?;
+            }
+
+            let rev_hash = hex_sha256(
+                format!("cellgemma-upsert:{}:{}:{}", now, pred.prediction_id, request_hash)
+                    .as_bytes(),
+            );
+            tx.execute(
+                "INSERT INTO kv_meta (key, value) VALUES ('kg_revision', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![rev_hash],
+            )
+            .map_err(|e| StreamError::Database(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| StreamError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Looks up a cached [`CellGemmaPrediction`] by deterministic request hash.
+    pub fn get_cellgemma_by_hash(
+        &self,
+        request_hash: &str,
+    ) -> Result<Option<CellGemmaPrediction>, StreamError> {
+        let json_opt: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT prediction_json FROM cellgemma_predictions
+                 WHERE request_hash = ?1 ORDER BY created_at_unix DESC LIMIT 1",
+                params![request_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StreamError::Database(e.to_string()))?;
+
+        match json_opt {
+            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Looks up a cached [`CellGemmaPrediction`] by `prediction_id`.
+    pub fn get_cellgemma_by_id(
+        &self,
+        prediction_id: &str,
+    ) -> Result<Option<CellGemmaPrediction>, StreamError> {
+        let json_opt: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT prediction_json FROM cellgemma_predictions WHERE prediction_id = ?1",
+                params![prediction_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StreamError::Database(e.to_string()))?;
+
+        match json_opt {
+            Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all cached [`CellGemmaPrediction`] entries ordered newest-first.
+    pub fn list_cellgemma_predictions(&self) -> Result<Vec<CellGemmaPrediction>, StreamError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT prediction_json FROM cellgemma_predictions
+                 ORDER BY created_at_unix DESC, prediction_id ASC",
+            )
+            .map_err(|e| StreamError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| StreamError::Database(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            let j = item.map_err(|e| StreamError::Database(e.to_string()))?;
+            if let Ok(pred) = serde_json::from_str::<CellGemmaPrediction>(&j) {
+                out.push(pred);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes a [`CellGemmaPrediction`] and any matching registered perturbation signature.
+    pub fn delete_cellgemma_prediction(
+        &mut self,
+        prediction_id: &str,
+    ) -> Result<bool, StreamError> {
+        let now = unix_now() as i64;
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| StreamError::Database(e.to_string()))?;
+        let removed = tx
+            .execute(
+                "DELETE FROM cellgemma_predictions WHERE prediction_id = ?1",
+                params![prediction_id],
+            )
+            .map_err(|e| StreamError::Database(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM perturbation_signatures WHERE id = ?1",
+            params![prediction_id],
+        )
+        .map_err(|e| StreamError::Database(e.to_string()))?;
+        if removed > 0 {
+            let rev_hash =
+                hex_sha256(format!("cellgemma-delete:{now}:{prediction_id}").as_bytes());
+            tx.execute(
+                "INSERT INTO kv_meta (key, value) VALUES ('kg_revision', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![rev_hash],
+            )
+            .map_err(|e| StreamError::Database(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| StreamError::Database(e.to_string()))?;
+        Ok(removed > 0)
     }
 }
 
@@ -808,5 +996,72 @@ mod tests {
             kg.signatures.len()
         );
         assert_ne!(store.kg_revision(), rev_before);
+    }
+
+    #[test]
+    fn sqlite_cellgemma_prediction_crud_and_signature_registration() {
+        use ca_core::{
+            parse_stage1_residual_tokens, CellGemmaPerturbationSpec, PerturbationKind,
+            DEFAULT_CELLGEMMA_MODEL_ID,
+        };
+
+        let mut store = SqliteKnowledgeStore::open_in_memory().unwrap();
+        store.ensure_seeded(build_seed_knowledge_graph).unwrap();
+
+        let tokens = parse_stage1_residual_tokens("+KLF2 +NFKBIA -ICAM1 -VCAM1").unwrap();
+        let pred = CellGemmaPrediction {
+            prediction_id: "CGEMMA_SQLITE_01".to_string(),
+            model_id: DEFAULT_CELLGEMMA_MODEL_ID.to_string(),
+            spec: CellGemmaPerturbationSpec {
+                perturbagen: "Dexamethasone".to_string(),
+                kind: PerturbationKind::SmallMoleculeCompound,
+                cell_context: "HUVEC".to_string(),
+                dose_or_condition: Some("1 uM".to_string()),
+                smiles: None,
+                decoder_dataset: Some("l1000".to_string()),
+            },
+            mechanism_of_action: "Glucocorticoid transrepression".to_string(),
+            stage1_raw_tokens: "+KLF2 +NFKBIA -ICAM1 -VCAM1".to_string(),
+            residual_genes: tokens,
+            stage2_decoder_used: Some("l1000".to_string()),
+            source_url: "https://huggingface.co/google/cellgemma-e4b".to_string(),
+            created_at_unix: 1_700_000_001,
+        };
+
+        store
+            .put_cellgemma_prediction("reqhash_abc", &pred, true)
+            .unwrap();
+        assert_eq!(store.stats().unwrap().cached_cellgemma_predictions, 1);
+
+        let by_hash = store
+            .get_cellgemma_by_hash("reqhash_abc")
+            .unwrap()
+            .expect("lookup by hash");
+        assert_eq!(by_hash.prediction_id, "CGEMMA_SQLITE_01");
+
+        let by_id = store
+            .get_cellgemma_by_id("CGEMMA_SQLITE_01")
+            .unwrap()
+            .expect("lookup by id");
+        assert_eq!(by_id.spec.perturbagen, "Dexamethasone");
+
+        let list = store.list_cellgemma_predictions().unwrap();
+        assert_eq!(list.len(), 1);
+
+        let kg = store.load_knowledge_graph().unwrap();
+        assert!(kg
+            .signatures
+            .iter()
+            .any(|s| s.id == "CGEMMA_SQLITE_01" && s.source_db.contains("CellGemma")));
+
+        assert!(store
+            .delete_cellgemma_prediction("CGEMMA_SQLITE_01")
+            .unwrap());
+        assert_eq!(store.stats().unwrap().cached_cellgemma_predictions, 0);
+        let kg_after = store.load_knowledge_graph().unwrap();
+        assert!(!kg_after
+            .signatures
+            .iter()
+            .any(|s| s.id == "CGEMMA_SQLITE_01"));
     }
 }

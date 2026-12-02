@@ -15,10 +15,12 @@
 
 #![forbid(unsafe_code)]
 
+use crate::cellgemma_client::parse_cellgemma_import_payload;
 use crate::{StreamError, StreamFormat};
 use ca_core::{
-    CausalEdge, EdgeClass, EdgeSign, EntityKind, EntityNode, KnowledgeGraph, PathwayDef,
-    PathwayReactionEdge, PerturbationSignature, SubcellularLocation,
+    prediction_to_perturbation_signature, CausalEdge, CellGemmaPrediction, EdgeClass, EdgeSign,
+    EntityKind, EntityNode, KnowledgeGraph, PathwayDef, PathwayReactionEdge, PerturbationSignature,
+    SubcellularLocation,
 };
 use std::collections::BTreeMap;
 
@@ -37,7 +39,30 @@ pub fn parse_stream_payload(
         StreamFormat::GoGafTsv => parse_go_gaf(payload),
         StreamFormat::OpenTargetsGraphQlJson => parse_open_targets_json(payload),
         StreamFormat::LincsSignaturesJson => parse_lincs_signatures_json(payload),
+        StreamFormat::CellGemmaJson => parse_cellgemma_signatures_json(payload),
     }
+}
+
+/// Parses one `CellGemmaPrediction` or an array of `CellGemmaPrediction` records into a `KnowledgeGraph`.
+pub fn parse_cellgemma_signatures_json(raw: &str) -> Result<(KnowledgeGraph, usize), StreamError> {
+    let mut kg = KnowledgeGraph::new();
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(preds) = serde_json::from_str::<Vec<CellGemmaPrediction>>(trimmed) {
+            let count = preds.len();
+            for p in preds {
+                kg.signatures
+                    .push(prediction_to_perturbation_signature(&p, 150));
+            }
+            kg.rebuild_indices();
+            return Ok((kg, count));
+        }
+    }
+    let pred = parse_cellgemma_import_payload(raw, None)?;
+    kg.signatures
+        .push(prediction_to_perturbation_signature(&pred, 150));
+    kg.rebuild_indices();
+    Ok((kg, 1))
 }
 
 /// Parses GMT (`Gene Matrix Transposed`) files from Reactome or WikiPathways.

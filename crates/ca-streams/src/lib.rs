@@ -22,6 +22,7 @@
 //! SHA-256 conditional incremental updates, and parsers for 8 open-source biological formats.
 
 pub mod batch_downloader;
+pub mod cellgemma_client;
 pub mod client;
 pub mod parsers;
 pub mod sqlite_store;
@@ -38,6 +39,11 @@ use thiserror::Error;
 pub use batch_downloader::{
     fetch_and_cache_reactome_diagram, run_batch_download_and_update, sync_reactome_gmt_bundle,
     sync_wikipathways_gpml_bundle, BatchProgressEvent, BatchSyncSummary,
+};
+pub use cellgemma_client::{
+    compute_cellgemma_request_hash, import_cellgemma_file, parse_cellgemma_import_payload,
+    predict_cellgemma_cached, CellGemmaBackend, CellGemmaClientConfig,
+    DEFAULT_LOCAL_CELLGEMMA_ENDPOINT,
 };
 pub use sqlite_store::{SqliteCacheStats, SqliteKnowledgeStore, StreamCacheMeta};
 
@@ -65,6 +71,7 @@ pub enum StreamFormat {
     GoGafTsv,
     OpenTargetsGraphQlJson,
     LincsSignaturesJson,
+    CellGemmaJson,
 }
 
 impl StreamFormat {
@@ -78,6 +85,7 @@ impl StreamFormat {
             Self::GoGafTsv => "Gene Ontology GAF 2.1",
             Self::OpenTargetsGraphQlJson => "Open Targets GraphQL JSON",
             Self::LincsSignaturesJson => "SigCom LINCS Consensus JSON",
+            Self::CellGemmaJson => "CellGemma Residual Prediction JSON",
         }
     }
 }
@@ -227,6 +235,19 @@ pub fn default_stream_registry() -> Vec<StreamDescriptor> {
             format: StreamFormat::LincsSignaturesJson,
             enabled_by_default: false,
             last_sync_status: "Consensus signatures cached in SQLite".to_string(),
+            last_sha256: None,
+            records_ingested: 0,
+        },
+        StreamDescriptor {
+            id: "cellgemma_e4b".to_string(),
+            name: "Google DeepMind CellGemma (google/cellgemma-e4b)".to_string(),
+            role_in_analysis: "In-silico residual perturbation signature inference & decoder import".to_string(),
+            license: "Apache-2.0 (Google DeepMind)".to_string(),
+            homepage_url: "https://huggingface.co/google/cellgemma-e4b".to_string(),
+            endpoint_url: "http://127.0.0.1:8765/predict".to_string(),
+            format: StreamFormat::CellGemmaJson,
+            enabled_by_default: false,
+            last_sync_status: "Use CellGemma Perturbation Studio or CLI cellgemma subcommand".to_string(),
             last_sha256: None,
             records_ingested: 0,
         },

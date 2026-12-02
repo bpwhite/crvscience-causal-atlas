@@ -32,6 +32,7 @@
 //!   - Shneiderman, B. (1992). Tree visualization with tree-maps: 2-d space-filling approach.
 
 pub mod canonical;
+pub mod cellgemma;
 pub mod cna;
 pub mod dataset;
 pub mod dea;
@@ -48,6 +49,13 @@ pub use canonical::{
     format_pathway_rescue_csv, format_pathway_rescue_json, run_canonical_pathways,
     screen_pathway_clamps_in_kg, simulate_map, simulate_map_in_kg, CanonicalPathwayHit,
     MapNodeState, MapSimulationResult, PathwayRescueScreenReport, PathwayRescueTarget,
+};
+pub use cellgemma::{
+    build_cellgemma_prompt, derive_baseline_genes_from_dataset, merge_stage2_log2fc,
+    parse_stage1_residual_tokens, parse_stage2_tsv, prediction_to_expression_dataset,
+    prediction_to_perturbation_signature, CellGemmaError, CellGemmaPerturbationSpec,
+    CellGemmaPrediction, CellGemmaPromptInput, ResidualGeneToken, CELLGEMMA_HF_URL,
+    DEFAULT_CELLGEMMA_MODEL_ID,
 };
 pub use cna::{run_causal_networks, CausalNetworkHit, CausalPathHop};
 pub use dataset::{
