@@ -23,17 +23,22 @@ mod theme;
 mod tui;
 
 use ca_core::{
-    builtin_cohorts, compute_regulator_rank_diff, format_pathway_rescue_csv,
-    format_pathway_rescue_json, format_perturbation_synergy_csv, format_perturbation_synergy_json,
+    build_cellgemma_prompt, builtin_cohorts, compute_regulator_rank_diff,
+    derive_baseline_genes_from_dataset, format_pathway_rescue_csv, format_pathway_rescue_json,
+    format_perturbation_synergy_csv, format_perturbation_synergy_json,
     format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table,
-    run_core_analysis, screen_pathway_clamps_in_kg, screen_perturbation_synergy,
-    seed_kb::build_seed_knowledge_graph, simulate_map, CoreAnalysisConfig, CoreAnalysisReport,
-    ExpressionDataset, KnowledgeGraph,
+    prediction_to_expression_dataset, run_core_analysis,
+    screen_pathway_clamps_in_kg, screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph,
+    simulate_map, CellGemmaPerturbationSpec, CellGemmaPromptInput, CoreAnalysisConfig,
+    CoreAnalysisReport, ExpressionDataset, KnowledgeGraph, PerturbationKind,
+    DEFAULT_CELLGEMMA_MODEL_ID,
 };
 use ca_streams::{
-    client::import_local_stream_file, run_batch_download_and_update, SqliteKnowledgeStore,
+    client::import_local_stream_file, import_cellgemma_file, predict_cellgemma_cached,
+    run_batch_download_and_update, CellGemmaBackend, CellGemmaClientConfig, SqliteKnowledgeStore,
+    DEFAULT_LOCAL_CELLGEMMA_ENDPOINT,
 };
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use gui::CausalAtlasApp;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -176,6 +181,162 @@ enum Commands {
         /// Maximum BH-FDR cutoff
         #[arg(long, default_value_t = 0.05)]
         fdr_cutoff: f64,
+    },
+
+    /// Predict, import, cache, list, and causally analyze CellGemma (google/cellgemma-e4b) perturbations
+    Cellgemma {
+        #[command(subcommand)]
+        action: CellGemmaCommand,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CellGemmaKindArg {
+    Drug,
+    Crispr,
+    Ligand,
+    Overexpression,
+}
+
+impl From<CellGemmaKindArg> for PerturbationKind {
+    fn from(value: CellGemmaKindArg) -> Self {
+        match value {
+            CellGemmaKindArg::Drug => Self::SmallMoleculeCompound,
+            CellGemmaKindArg::Crispr => Self::CrisprKnockout,
+            CellGemmaKindArg::Ligand => Self::LigandStimulus,
+            CellGemmaKindArg::Overexpression => Self::Overexpression,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum CellGemmaCommand {
+    /// Print the formatted Gemma 4 user/model prompt from a cohort or CSV/TSV file
+    Prompt {
+        /// Optional baseline expression CSV/TSV (defaults to built-in cohort 0)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Perturbagen name (drug, CRISPR gene, cytokine, or ligand)
+        #[arg(long)]
+        perturbagen: String,
+        /// Perturbation class
+        #[arg(long, value_enum, default_value_t = CellGemmaKindArg::Drug)]
+        kind: CellGemmaKindArg,
+        /// Biological cell line / tissue context
+        #[arg(long, default_value = "HUVEC")]
+        cell_context: String,
+        /// Optional dose or exposure condition string
+        #[arg(long)]
+        dose: Option<String>,
+        /// Optional canonical SMILES string for small molecules
+        #[arg(long)]
+        smiles: Option<String>,
+        /// Maximum baseline genes included in Source / Mean Global lines
+        #[arg(long, default_value_t = 250)]
+        max_source_genes: usize,
+    },
+
+    /// Run live CellGemma prediction via local HTTP sidecar or Hugging Face Inference API and cache in SQLite WAL
+    Predict {
+        /// Optional baseline expression CSV/TSV (defaults to built-in cohort 0)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Perturbagen name (drug, CRISPR gene, cytokine, or ligand)
+        #[arg(long)]
+        perturbagen: String,
+        /// Perturbation class
+        #[arg(long, value_enum, default_value_t = CellGemmaKindArg::Drug)]
+        kind: CellGemmaKindArg,
+        /// Biological cell line / tissue context
+        #[arg(long, default_value = "HUVEC")]
+        cell_context: String,
+        /// Optional dose or exposure condition string
+        #[arg(long)]
+        dose: Option<String>,
+        /// Optional canonical SMILES string for small molecules
+        #[arg(long)]
+        smiles: Option<String>,
+        /// Optional Stage 2 ExpressionDecoder dataset name (e.g., tahoe, l1000, k562)
+        #[arg(long)]
+        decoder: Option<String>,
+        /// Maximum baseline genes included in the prompt
+        #[arg(long, default_value_t = 250)]
+        max_source_genes: usize,
+        /// Local HTTP inference sidecar endpoint URL (or CELLGEMMA_ENDPOINT env var)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Query Hugging Face Inference API using HF_TOKEN env var instead of local sidecar
+        #[arg(long)]
+        hf: bool,
+        /// Model ID (default: google/cellgemma-e4b)
+        #[arg(long, default_value = DEFAULT_CELLGEMMA_MODEL_ID)]
+        model: String,
+        /// Maximum generated tokens
+        #[arg(long, default_value_t = 256)]
+        max_new_tokens: usize,
+        /// Bypass SQLite cache and force fresh HTTP inference
+        #[arg(long)]
+        force: bool,
+        /// Skip registering prediction as a PerturbationSignature in the knowledge graph
+        #[arg(long)]
+        no_register_signature: bool,
+        /// Optional JSON output path for the prediction record
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Import a pre-computed CellGemma JSON, Stage 1 +GENE/-GENE text, or Stage 2 TSV into SQLite WAL
+    Import {
+        /// Path to pre-computed prediction file (`.json`, `.txt`, `.tsv`, `.csv`)
+        #[arg(short, long)]
+        file: PathBuf,
+        /// Perturbagen fallback name (required only for raw text/TSV without JSON metadata)
+        #[arg(long)]
+        perturbagen: Option<String>,
+        /// Perturbation class fallback
+        #[arg(long, value_enum, default_value_t = CellGemmaKindArg::Drug)]
+        kind: CellGemmaKindArg,
+        /// Cell context fallback
+        #[arg(long, default_value = "HUVEC")]
+        cell_context: String,
+        /// Dose fallback string
+        #[arg(long)]
+        dose: Option<String>,
+        /// Skip registering imported prediction as a PerturbationSignature
+        #[arg(long)]
+        no_register_signature: bool,
+    },
+
+    /// List cached CellGemma predictions stored in SQLite WAL
+    List {
+        /// Output machine-readable JSON array
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Convert a cached or imported CellGemma prediction into an ExpressionDataset and run full ca-core causal analysis
+    Analyze {
+        /// Cached prediction ID in SQLite WAL (e.g., CGEMMA_...)
+        #[arg(long)]
+        id: Option<String>,
+        /// Pre-computed prediction file path to import and analyze directly
+        #[arg(short, long)]
+        file: Option<PathBuf>,
+        /// Output CoreAnalysisReport JSON path
+        #[arg(short, long, default_value = "cellgemma_causal_report.json")]
+        output: PathBuf,
+        /// Minimum |log2FC| cutoff
+        #[arg(long, default_value_t = 1.0)]
+        fc_cutoff: f64,
+        /// Maximum BH-FDR cutoff
+        #[arg(long, default_value_t = 0.05)]
+        fdr_cutoff: f64,
+        /// Optional empirical cohort CSV/TSV to compute a Regulator Rank Diff against
+        #[arg(long)]
+        diff_against: Option<PathBuf>,
+        /// Output path for optional Regulator Rank Diff JSON digest
+        #[arg(long)]
+        diff_out: Option<PathBuf>,
     },
 }
 
@@ -879,9 +1040,252 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Saved Perturbation Synergy Screen CSV -> {}", csv_path.display());
             }
         }
+        Commands::Cellgemma { action } => {
+            let mut store = open_seeded_db(&db_path)?;
+            match action {
+                CellGemmaCommand::Prompt {
+                    input,
+                    perturbagen,
+                    kind,
+                    cell_context,
+                    dose,
+                    smiles,
+                    max_source_genes,
+                } => {
+                    let dataset = load_input_or_default_cohort(input)?;
+                    let source_genes =
+                        derive_baseline_genes_from_dataset(&dataset, max_source_genes);
+                    let prompt_in = CellGemmaPromptInput {
+                        spec: CellGemmaPerturbationSpec {
+                            perturbagen,
+                            kind: kind.into(),
+                            cell_context,
+                            dose_or_condition: dose,
+                            smiles,
+                            decoder_dataset: None,
+                        },
+                        mean_global_genes: source_genes.clone(),
+                        source_genes,
+                    };
+                    let prompt = build_cellgemma_prompt(&prompt_in)?;
+                    println!("{prompt}");
+                }
+                CellGemmaCommand::Predict {
+                    input,
+                    perturbagen,
+                    kind,
+                    cell_context,
+                    dose,
+                    smiles,
+                    decoder,
+                    max_source_genes,
+                    endpoint,
+                    hf,
+                    model,
+                    max_new_tokens,
+                    force,
+                    no_register_signature,
+                    output,
+                } => {
+                    let dataset = load_input_or_default_cohort(input)?;
+                    let source_genes =
+                        derive_baseline_genes_from_dataset(&dataset, max_source_genes);
+                    let prompt_in = CellGemmaPromptInput {
+                        spec: CellGemmaPerturbationSpec {
+                            perturbagen,
+                            kind: kind.into(),
+                            cell_context,
+                            dose_or_condition: dose,
+                            smiles,
+                            decoder_dataset: decoder,
+                        },
+                        mean_global_genes: source_genes.clone(),
+                        source_genes,
+                    };
+                    let default_ep = std::env::var("CELLGEMMA_ENDPOINT")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| DEFAULT_LOCAL_CELLGEMMA_ENDPOINT.to_string());
+                    let backend = if hf {
+                        CellGemmaBackend::HuggingFaceInference {
+                            model_id: model.clone(),
+                            api_token: None,
+                        }
+                    } else {
+                        CellGemmaBackend::LocalHttp {
+                            endpoint_url: endpoint.unwrap_or(default_ep),
+                        }
+                    };
+                    let cfg = CellGemmaClientConfig {
+                        backend,
+                        model_id: model,
+                        max_new_tokens,
+                        timeout_secs: 120,
+                        force_refresh: force,
+                    };
+                    let (pred, was_hit) = predict_cellgemma_cached(
+                        &mut store,
+                        &prompt_in,
+                        &cfg,
+                        !no_register_signature,
+                    )?;
+                    if let Some(out_path) = output {
+                        std::fs::write(&out_path, serde_json::to_string_pretty(&pred)?)?;
+                        println!("Saved CellGemma prediction JSON -> {}", out_path.display());
+                    }
+                    println!(
+                        "CellGemma [{}] {} -> {} ({}) | {} residual genes",
+                        if was_hit { "SQLite CACHE HIT" } else { "INFERRED & CACHED" },
+                        pred.prediction_id,
+                        pred.spec.perturbagen,
+                        pred.spec.cell_context,
+                        pred.residual_genes.len()
+                    );
+                }
+                CellGemmaCommand::Import {
+                    file,
+                    perturbagen,
+                    kind,
+                    cell_context,
+                    dose,
+                    no_register_signature,
+                } => {
+                    let fb = perturbagen.map(|p| CellGemmaPerturbationSpec {
+                        perturbagen: p,
+                        kind: kind.into(),
+                        cell_context,
+                        dose_or_condition: dose,
+                        smiles: None,
+                        decoder_dataset: None,
+                    });
+                    let pred = import_cellgemma_file(
+                        &mut store,
+                        &file,
+                        fb.as_ref(),
+                        !no_register_signature,
+                    )?;
+                    println!(
+                        "Imported CellGemma prediction {} ({} in {}, {} residual genes, registered_sig={})",
+                        pred.prediction_id,
+                        pred.spec.perturbagen,
+                        pred.spec.cell_context,
+                        pred.residual_genes.len(),
+                        !no_register_signature
+                    );
+                }
+                CellGemmaCommand::List { json } => {
+                    let preds = store.list_cellgemma_predictions()?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&preds)?);
+                    } else if preds.is_empty() {
+                        println!("No cached CellGemma predictions in {}", db_path.display());
+                    } else {
+                        for p in &preds {
+                            let up = p.residual_genes.iter().filter(|g| g.direction > 0).count();
+                            let down = p.residual_genes.iter().filter(|g| g.direction < 0).count();
+                            println!(
+                                "{}\t{}\t{}\t{}\t+{} / -{}\t{}",
+                                p.prediction_id,
+                                p.spec.perturbagen,
+                                p.spec.kind.label(),
+                                p.spec.cell_context,
+                                up,
+                                down,
+                                p.model_id
+                            );
+                        }
+                    }
+                }
+                CellGemmaCommand::Analyze {
+                    id,
+                    file,
+                    output,
+                    fc_cutoff,
+                    fdr_cutoff,
+                    diff_against,
+                    diff_out,
+                } => {
+                    let pred = if let Some(ref fpath) = file {
+                        import_cellgemma_file(&mut store, fpath, None, true)?
+                    } else if let Some(ref pid) = id {
+                        store.get_cellgemma_by_id(pid)?.ok_or_else(|| {
+                            format!("CellGemma prediction ID '{pid}' not found in SQLite cache")
+                        })?
+                    } else {
+                        store
+                            .list_cellgemma_predictions()?
+                            .into_iter()
+                            .next()
+                            .ok_or("No CellGemma predictions found; supply --id or --file")?
+                    };
+
+                    let graph = store.load_knowledge_graph()?;
+                    let dataset = prediction_to_expression_dataset(&pred, 2.5);
+                    let cfg = CoreAnalysisConfig {
+                        abs_log2fc_cutoff: fc_cutoff,
+                        fdr_cutoff,
+                        ..CoreAnalysisConfig::default()
+                    };
+                    let report = if let Some(cached) = store.get_cached_analysis(&dataset, &cfg)? {
+                        cached
+                    } else {
+                        let r = run_core_analysis(&dataset, &graph, &cfg);
+                        store.put_cached_analysis(&dataset, &cfg, &r)?;
+                        r
+                    };
+                    std::fs::write(&output, serde_json::to_string_pretty(&report)?)?;
+                    println!(
+                        "Analyzed CellGemma {} ('{}', {} active DEGs, {} pathways, {} regulators) -> {}",
+                        pred.prediction_id,
+                        report.dataset_name,
+                        report.summary.active_genes,
+                        report.canonical_pathways.len(),
+                        report.upstream_regulators.len(),
+                        output.display()
+                    );
+
+                    if let Some(emp_path) = diff_against {
+                        let emp_ds = load_input_or_default_cohort(Some(emp_path))?;
+                        let emp_rep = run_core_analysis(&emp_ds, &graph, &cfg);
+                        let digest = compute_regulator_rank_diff(&emp_rep, &report);
+                        let target_diff = diff_out
+                            .unwrap_or_else(|| PathBuf::from("cellgemma_regulator_rank_diff.json"));
+                        std::fs::write(
+                            &target_diff,
+                            format_regulator_rank_diff_json(&digest)?,
+                        )?;
+                        println!(
+                            "Saved CellGemma Regulator Rank Diff ({} shared, {} flips, rho={:.3}) -> {}",
+                            digest.shared_count,
+                            digest.direction_flip_count,
+                            digest.spearman_rank_rho,
+                            target_diff.display()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     Ok(())
+}
+
+fn load_input_or_default_cohort(
+    input: Option<PathBuf>,
+) -> Result<ExpressionDataset, Box<dyn std::error::Error>> {
+    if let Some(in_path) = input {
+        let raw = std::fs::read_to_string(&in_path)?;
+        let name = in_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Input");
+        Ok(parse_expression_table(name, &raw)?)
+    } else {
+        Ok(builtin_cohorts()
+            .into_iter()
+            .next()
+            .ok_or("No built-in expression cohorts available")?)
+    }
 }
 
 #[cfg(test)]
@@ -941,5 +1345,69 @@ mod tests {
             }
             other => panic!("Unexpected command: {:?}", other),
         }
+    }
+
+    #[test]
+    fn cli_parses_cellgemma_subcommands_and_imports_offline_fixture() {
+        let cli_prompt = Cli::try_parse_from([
+            "causal-atlas",
+            "cellgemma",
+            "prompt",
+            "--perturbagen",
+            "Dexamethasone",
+            "--kind",
+            "drug",
+            "--cell-context",
+            "HUVEC",
+        ])
+        .expect("cellgemma prompt parses");
+        assert!(matches!(
+            cli_prompt.command,
+            Some(Commands::Cellgemma {
+                action: CellGemmaCommand::Prompt { .. }
+            })
+        ));
+
+        let cli_analyze = Cli::try_parse_from([
+            "causal-atlas",
+            "cellgemma",
+            "analyze",
+            "--file",
+            "examples/cellgemma_dexamethasone_huvec.json",
+            "--output",
+            "out.json",
+        ])
+        .expect("cellgemma analyze parses");
+        assert!(matches!(
+            cli_analyze.command,
+            Some(Commands::Cellgemma {
+                action: CellGemmaCommand::Analyze { .. }
+            })
+        ));
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fixture = manifest_dir
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("cellgemma_dexamethasone_huvec.json");
+        let mut store = SqliteKnowledgeStore::open_in_memory().expect("in-memory sqlite");
+        store
+            .ensure_seeded(build_seed_knowledge_graph)
+            .expect("seed kg");
+        let pred = import_cellgemma_file(&mut store, &fixture, None, true)
+            .expect("import example fixture");
+        assert_eq!(pred.prediction_id, "CGEMMA_EXAMPLE_DEX_HUVEC");
+        let graph = store.load_knowledge_graph().expect("load kg");
+        let ds = prediction_to_expression_dataset(&pred, 2.5);
+        let rep = run_core_analysis(
+            &ds,
+            &graph,
+            &CoreAnalysisConfig {
+                cna_permutations: 100,
+                ..CoreAnalysisConfig::default()
+            },
+        );
+        assert!(rep.summary.active_genes >= 10);
     }
 }

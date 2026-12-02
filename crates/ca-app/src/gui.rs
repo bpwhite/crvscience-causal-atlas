@@ -22,22 +22,26 @@ use crate::theme::{
     lerp_color, EdgeObstacle, ScientificPalette, WorkbenchPaletteMode,
 };
 use ca_core::{
-    build_mechanistic_network, builtin_cohorts, compute_pathway_world_layout_cached,
-    compute_regulator_rank_diff, compute_tiered_causal_layout, format_perturbation_synergy_csv,
+    build_cellgemma_prompt, build_mechanistic_network, builtin_cohorts,
+    compute_pathway_world_layout_cached, compute_regulator_rank_diff, compute_tiered_causal_layout,
+    derive_baseline_genes_from_dataset, format_perturbation_synergy_csv,
     format_perturbation_synergy_json, format_regulator_rank_diff_csv,
-    format_regulator_rank_diff_json, parse_expression_table, recompute_and_cache_pathway_layout,
-    run_comparison_analysis, run_core_analysis, screen_pathway_clamps_in_kg,
-    screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph,
-    select_stratified_mechanistic_targets, simulate_map_in_kg, ComparisonMetric,
-    CoreAnalysisConfig, CoreAnalysisReport, EdgeSign, EntityKind, ExpressionDataset,
-    KnowledgeGraph, PathwayRescueScreenReport, PerturbationSynergyReport, PredictedState,
-    SubcellularLocation, TieredNodeSpec, MIN_NODE_DX, MIN_NODE_DY,
+    format_regulator_rank_diff_json, parse_expression_table, prediction_to_expression_dataset,
+    recompute_and_cache_pathway_layout, run_comparison_analysis, run_core_analysis,
+    screen_pathway_clamps_in_kg, screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph,
+    select_stratified_mechanistic_targets, simulate_map_in_kg, CellGemmaPerturbationSpec,
+    CellGemmaPrediction, CellGemmaPromptInput, ComparisonMetric, CoreAnalysisConfig,
+    CoreAnalysisReport, EdgeSign, EntityKind, ExpressionDataset, KnowledgeGraph,
+    PathwayRescueScreenReport, PerturbationKind, PerturbationSynergyReport, PredictedState,
+    SubcellularLocation, TieredNodeSpec, DEFAULT_CELLGEMMA_MODEL_ID, MIN_NODE_DX, MIN_NODE_DY,
 };
 use ca_streams::{
     client::{fetch_remote_stream_conditional, import_local_stream_file},
-    default_stream_registry, fetch_and_cache_reactome_diagram, load_compressed_snapshot,
-    run_batch_download_and_update, save_compressed_snapshot, BatchProgressEvent, BatchSyncSummary,
-    SqliteCacheStats, SqliteKnowledgeStore, StreamDescriptor,
+    default_stream_registry, fetch_and_cache_reactome_diagram, import_cellgemma_file,
+    load_compressed_snapshot, predict_cellgemma_cached, run_batch_download_and_update,
+    save_compressed_snapshot, BatchProgressEvent, BatchSyncSummary, CellGemmaBackend,
+    CellGemmaClientConfig, SqliteCacheStats, SqliteKnowledgeStore, StreamDescriptor,
+    DEFAULT_LOCAL_CELLGEMMA_ENDPOINT,
 };
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -89,6 +93,7 @@ pub enum PhenotypeDrugSubTab {
     ComparisonAndReversers,
     DownstreamTreeMap,
     RegulatorEffectsFlow,
+    CellGemmaStudio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +258,9 @@ enum WorkerMessage {
         pathway_id: String,
         result: Result<usize, String>,
     },
+    CellGemmaPredicted {
+        result: Result<(CellGemmaPrediction, bool), String>,
+    },
 }
 
 enum GuiAction {
@@ -316,6 +324,10 @@ enum GuiAction {
     RunPerturbationSynergyScreen,
     ExportPerturbationSynergyJsonDialog,
     ExportPerturbationSynergyCsvDialog,
+    ImportCellGemmaDialog,
+    RunCellGemmaPredict,
+    LoadCellGemmaAsCohort(String),
+    DeleteCellGemmaPrediction(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +351,8 @@ enum CaPaletteAction {
     ExportRankDiffCsv,
     ExportPerturbationSynergyJson,
     ExportPerturbationSynergyCsv,
+    TabCellGemmaStudio,
+    ImportCellGemmaFile,
     ToggleAbout,
 }
 
@@ -485,6 +499,20 @@ const CA_PALETTE_COMMANDS: &[CaPaletteCommand] = &[
         action: CaPaletteAction::ExportPerturbationSynergyCsv,
     },
     CaPaletteCommand {
+        label: "CellGemma: Open Perturbation Studio",
+        category: "View",
+        hotkey: "",
+        keywords: "cellgemma perturbation inference residual gemma4 studio",
+        action: CaPaletteAction::TabCellGemmaStudio,
+    },
+    CaPaletteCommand {
+        label: "CellGemma: Import Prediction JSON / TSV",
+        category: "Data",
+        hotkey: "",
+        keywords: "cellgemma import prediction residual tokens lfc json tsv",
+        action: CaPaletteAction::ImportCellGemmaFile,
+    },
+    CaPaletteCommand {
         label: "Toggle About Causal Atlas Dialog",
         category: "Help",
         hotkey: "F1",
@@ -574,6 +602,17 @@ pub struct CausalAtlasApp {
     perturb_search: String,
     perturb_role_filter: PerturbRoleFilter,
     selected_perturb_idx: usize,
+    cellgemma_predictions: Vec<CellGemmaPrediction>,
+    selected_cellgemma_idx: usize,
+    cg_perturbagen: String,
+    cg_kind: PerturbationKind,
+    cg_cell_context: String,
+    cg_dose: String,
+    cg_smiles: String,
+    cg_decoder_dataset: String,
+    cg_endpoint_url: String,
+    cg_use_hf: bool,
+    cg_force_refresh: bool,
     about_open: bool,
     selected_ura_idx: usize,
     mechanistic_node_offsets: BTreeMap<String, Vec2>,
@@ -681,6 +720,11 @@ impl CausalAtlasApp {
             .collect();
 
         let db_stats = db.stats().unwrap_or_default();
+        let cellgemma_predictions = db.list_cellgemma_predictions().unwrap_or_default();
+        let default_cg_endpoint = std::env::var("CELLGEMMA_ENDPOINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_LOCAL_CELLGEMMA_ENDPOINT.to_string());
         let default_diff_b = usize::from(reports.len() > 1);
         let (tx, rx) = mpsc::channel();
 
@@ -726,6 +770,17 @@ impl CausalAtlasApp {
             perturb_search: String::new(),
             perturb_role_filter: PerturbRoleFilter::All,
             selected_perturb_idx: 0,
+            cellgemma_predictions,
+            selected_cellgemma_idx: 0,
+            cg_perturbagen: "Dexamethasone".to_string(),
+            cg_kind: PerturbationKind::SmallMoleculeCompound,
+            cg_cell_context: "HUVEC".to_string(),
+            cg_dose: "1 uM / 6h".to_string(),
+            cg_smiles: String::new(),
+            cg_decoder_dataset: "l1000".to_string(),
+            cg_endpoint_url: default_cg_endpoint,
+            cg_use_hf: false,
+            cg_force_refresh: false,
             about_open: false,
             selected_ura_idx: 0,
             mechanistic_node_offsets: BTreeMap::new(),
@@ -795,6 +850,12 @@ impl CausalAtlasApp {
     fn refresh_from_sqlite(&mut self) {
         if let Ok(loaded) = self.db.load_knowledge_graph() {
             self.kg = loaded;
+        }
+        if let Ok(preds) = self.db.list_cellgemma_predictions() {
+            self.cellgemma_predictions = preds;
+            if self.selected_cellgemma_idx >= self.cellgemma_predictions.len() {
+                self.selected_cellgemma_idx = 0;
+            }
         }
         for st in &mut self.streams {
             if let Ok(Some(meta)) = self.db.get_stream_meta(&st.id) {
@@ -915,6 +976,35 @@ impl CausalAtlasApp {
                         }
                         Err(e) => {
                             self.status_banner = format!("Diagram fetch note ({pathway_id}): {e}");
+                        }
+                    }
+                }
+                WorkerMessage::CellGemmaPredicted { result } => {
+                    self.worker_busy = false;
+                    match result {
+                        Ok((pred, was_hit)) => {
+                            self.refresh_from_sqlite();
+                            if let Some(pos) = self
+                                .cellgemma_predictions
+                                .iter()
+                                .position(|p| p.prediction_id == pred.prediction_id)
+                            {
+                                self.selected_cellgemma_idx = pos;
+                            }
+                            let msg = format!(
+                                "CellGemma [{}]: {} ({}, {} residual genes)",
+                                if was_hit { "SQLite CACHE HIT" } else { "INFERRED & CACHED" },
+                                pred.spec.perturbagen,
+                                pred.spec.cell_context,
+                                pred.residual_genes.len()
+                            );
+                            self.status_banner = msg.clone();
+                            self.sync_logs.push(msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("CellGemma prediction error: {e}");
+                            self.status_banner = msg.clone();
+                            self.sync_logs.push(msg);
                         }
                     }
                 }
@@ -1811,6 +1901,165 @@ impl CausalAtlasApp {
                     }
                 }
             }
+            GuiAction::ImportCellGemmaDialog => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("CellGemma Prediction (JSON / TSV / TXT)", &["json", "tsv", "csv", "txt"])
+                    .pick_file()
+                {
+                    let fb = if !self.cg_perturbagen.trim().is_empty() {
+                        Some(CellGemmaPerturbationSpec {
+                            perturbagen: self.cg_perturbagen.trim().to_string(),
+                            kind: self.cg_kind,
+                            cell_context: self.cg_cell_context.trim().to_string(),
+                            dose_or_condition: (!self.cg_dose.trim().is_empty())
+                                .then(|| self.cg_dose.trim().to_string()),
+                            smiles: (!self.cg_smiles.trim().is_empty())
+                                .then(|| self.cg_smiles.trim().to_string()),
+                            decoder_dataset: (!self.cg_decoder_dataset.trim().is_empty())
+                                .then(|| self.cg_decoder_dataset.trim().to_string()),
+                        })
+                    } else {
+                        None
+                    };
+                    match import_cellgemma_file(&mut self.db, &path, fb.as_ref(), true) {
+                        Ok(pred) => {
+                            self.refresh_from_sqlite();
+                            if let Some(pos) = self
+                                .cellgemma_predictions
+                                .iter()
+                                .position(|p| p.prediction_id == pred.prediction_id)
+                            {
+                                self.selected_cellgemma_idx = pos;
+                            }
+                            let msg = format!(
+                                "Imported CellGemma prediction '{}' ({} residual genes) -> {}",
+                                pred.spec.perturbagen,
+                                pred.residual_genes.len(),
+                                pred.prediction_id
+                            );
+                            self.status_banner = msg.clone();
+                            self.sync_logs.push(msg);
+                        }
+                        Err(e) => {
+                            self.status_banner = format!("CellGemma import error: {e}");
+                        }
+                    }
+                }
+            }
+            GuiAction::RunCellGemmaPredict => {
+                if self.worker_busy {
+                    return;
+                }
+                let active_ds = &self.cohorts[self.active_cohort_idx];
+                let source_genes = derive_baseline_genes_from_dataset(active_ds, 250);
+                let spec = CellGemmaPerturbationSpec {
+                    perturbagen: self.cg_perturbagen.trim().to_string(),
+                    kind: self.cg_kind,
+                    cell_context: self.cg_cell_context.trim().to_string(),
+                    dose_or_condition: (!self.cg_dose.trim().is_empty())
+                        .then(|| self.cg_dose.trim().to_string()),
+                    smiles: (!self.cg_smiles.trim().is_empty())
+                        .then(|| self.cg_smiles.trim().to_string()),
+                    decoder_dataset: (!self.cg_decoder_dataset.trim().is_empty())
+                        .then(|| self.cg_decoder_dataset.trim().to_string()),
+                };
+                if spec.perturbagen.is_empty() {
+                    self.status_banner =
+                        "CellGemma error: enter a perturbagen name before running inference"
+                            .to_string();
+                    return;
+                }
+                let input = CellGemmaPromptInput {
+                    spec,
+                    mean_global_genes: source_genes.clone(),
+                    source_genes,
+                };
+                let backend = if self.cg_use_hf {
+                    CellGemmaBackend::HuggingFaceInference {
+                        model_id: DEFAULT_CELLGEMMA_MODEL_ID.to_string(),
+                        api_token: None,
+                    }
+                } else {
+                    CellGemmaBackend::LocalHttp {
+                        endpoint_url: self.cg_endpoint_url.trim().to_string(),
+                    }
+                };
+                let cfg = CellGemmaClientConfig {
+                    backend,
+                    model_id: DEFAULT_CELLGEMMA_MODEL_ID.to_string(),
+                    max_new_tokens: 256,
+                    timeout_secs: 120,
+                    force_refresh: self.cg_force_refresh,
+                };
+                self.worker_busy = true;
+                self.status_banner = format!(
+                    "Running CellGemma inference for '{}' ({})...",
+                    input.spec.perturbagen, input.spec.cell_context
+                );
+                let db_path = self.db_path.clone();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let res = SqliteKnowledgeStore::open(&db_path)
+                        .and_then(|mut s| predict_cellgemma_cached(&mut s, &input, &cfg, true))
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(WorkerMessage::CellGemmaPredicted { result: res });
+                });
+            }
+            GuiAction::LoadCellGemmaAsCohort(pred_id) => {
+                let pred_opt = self
+                    .cellgemma_predictions
+                    .iter()
+                    .find(|p| p.prediction_id == pred_id)
+                    .cloned();
+                let Some(pred) = pred_opt else {
+                    return;
+                };
+                let ds = prediction_to_expression_dataset(&pred, 2.5);
+                if let Some(existing_idx) = self.cohorts.iter().position(|c| c.name == ds.name) {
+                    self.cohorts[existing_idx] = ds;
+                    let (rep, _) = self.compute_or_load_cached(existing_idx);
+                    self.reports[existing_idx] = rep;
+                    self.active_cohort_idx = existing_idx;
+                } else {
+                    self.cohorts.push(ds);
+                    let new_idx = self.cohorts.len() - 1;
+                    let (rep, _) = self.compute_or_load_cached(new_idx);
+                    self.reports.push(rep);
+                    self.active_cohort_idx = new_idx;
+                }
+                self.selected_pathway_idx = 0;
+                self.override_pathway_id = None;
+                self.selected_ura_idx = 0;
+                self.selected_cna_idx = 0;
+                self.selected_reg_effect_idx = 0;
+                self.selected_perturb_idx = 0;
+                self.map_user_clamps.clear();
+                self.active_drug_rescue_name = None;
+                self.pathway_rescue_screen = None;
+                self.perturbation_synergy = None;
+                self.pathway_fit_pending = true;
+                self.ura_fit_pending = true;
+                self.re_fit_pending = true;
+                self.active_tab = WorkbenchTab::PathwayAtlas;
+                self.status_banner = format!(
+                    "Loaded CellGemma prediction '{}' ({} DEGs) as active causal analysis cohort",
+                    self.cohorts[self.active_cohort_idx].name,
+                    self.reports[self.active_cohort_idx].summary.active_genes
+                );
+            }
+            GuiAction::DeleteCellGemmaPrediction(pred_id) => {
+                match self.db.delete_cellgemma_prediction(&pred_id) {
+                    Ok(true) => {
+                        self.refresh_from_sqlite();
+                        self.status_banner =
+                            format!("Deleted CellGemma prediction '{pred_id}' from SQLite WAL");
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.status_banner = format!("Delete CellGemma error: {e}");
+                    }
+                }
+            }
         }
     }
 }
@@ -2176,6 +2425,18 @@ impl CausalAtlasApp {
                     {
                         self.phenotype_subtab = PhenotypeDrugSubTab::RegulatorEffectsFlow;
                     }
+                    if ui
+                        .selectable_label(
+                            self.phenotype_subtab == PhenotypeDrugSubTab::CellGemmaStudio,
+                            format!(
+                                "CellGemma Studio ({})",
+                                self.cellgemma_predictions.len()
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.phenotype_subtab = PhenotypeDrugSubTab::CellGemmaStudio;
+                    }
                 });
                 ui.separator();
                 match self.phenotype_subtab {
@@ -2187,6 +2448,9 @@ impl CausalAtlasApp {
                     }
                     PhenotypeDrugSubTab::RegulatorEffectsFlow => {
                         self.render_regulator_effects_tab(ui, &pal, &mut actions);
+                    }
+                    PhenotypeDrugSubTab::CellGemmaStudio => {
+                        self.render_cellgemma_studio_tab(ui, &pal, &mut actions);
                     }
                 }
             }
@@ -5718,6 +5982,338 @@ impl CausalAtlasApp {
         });
     }
 
+    fn render_cellgemma_studio_tab(
+        &mut self,
+        ui: &mut Ui,
+        pal: &ScientificPalette,
+        actions: &mut Vec<GuiAction>,
+    ) {
+        let total_avail_w = ui.available_width().max(760.0);
+        let total_avail_h = ui.available_height().max(380.0);
+        let gap = 12.0;
+        let left_w = (total_avail_w * 0.42)
+            .clamp(420.0, 540.0)
+            .min((total_avail_w - 400.0).max(320.0));
+        let right_w = (total_avail_w - left_w - gap - 8.0).max(380.0);
+
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, total_avail_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |left_ui| {
+                    left_ui.set_max_width(left_w);
+                    left_ui.heading("CellGemma Perturbation Studio (google/cellgemma-e4b)");
+                    left_ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "In-silico candidate hypothesis engine: builds strict Gemma 4 residual prompts from the active cohort baseline, runs local/Hugging Face HTTP inference or imports pre-computed Stage 1/2 files, and registers signatures into SQLite WAL.",
+                            )
+                            .size(11.5)
+                            .color(pal.text_muted),
+                        )
+                        .wrap(),
+                    );
+                    left_ui.add_space(6.0);
+
+                    left_ui.group(|ui| {
+                        egui::Grid::new("cellgemma_spec_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Perturbagen:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.cg_perturbagen)
+                                        .desired_width(240.0)
+                                        .hint_text("e.g., Dexamethasone, TP53, IFNG"),
+                                );
+                                ui.end_row();
+
+                                ui.label("Class:");
+                                egui::ComboBox::from_id_salt("cg_kind_combo")
+                                    .selected_text(self.cg_kind.label())
+                                    .width(240.0)
+                                    .show_ui(ui, |ui| {
+                                        for k in [
+                                            PerturbationKind::SmallMoleculeCompound,
+                                            PerturbationKind::CrisprKnockout,
+                                            PerturbationKind::LigandStimulus,
+                                            PerturbationKind::Overexpression,
+                                        ] {
+                                            ui.selectable_value(&mut self.cg_kind, k, k.label());
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Cell Context:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.cg_cell_context)
+                                        .desired_width(240.0)
+                                        .hint_text("e.g., HUVEC, K562, MCF7"),
+                                );
+                                ui.end_row();
+
+                                ui.label("Dose / Condition:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.cg_dose)
+                                        .desired_width(240.0)
+                                        .hint_text("Optional (e.g., 1 uM / 6h)"),
+                                );
+                                ui.end_row();
+
+                                ui.label("SMILES (optional):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.cg_smiles)
+                                        .desired_width(240.0)
+                                        .hint_text("Canonical SMILES for compounds"),
+                                );
+                                ui.end_row();
+
+                                ui.label("Stage 2 Decoder:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.cg_decoder_dataset)
+                                        .desired_width(240.0)
+                                        .hint_text("Optional (e.g., l1000, tahoe, k562)"),
+                                );
+                                ui.end_row();
+                            });
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut self.cg_use_hf,
+                                "Use HF Inference API (HF_TOKEN)",
+                            );
+                            ui.checkbox(&mut self.cg_force_refresh, "Force Refresh");
+                        });
+                        if !self.cg_use_hf {
+                            ui.horizontal(|ui| {
+                                ui.label("Local Endpoint:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.cg_endpoint_url)
+                                        .desired_width(235.0),
+                                );
+                            });
+                        }
+
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.worker_busy,
+                                    egui::Button::new("Run CellGemma Inference"),
+                                )
+                                .clicked()
+                            {
+                                actions.push(GuiAction::RunCellGemmaPredict);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.worker_busy,
+                                    egui::Button::new("Import Prediction JSON / TSV..."),
+                                )
+                                .clicked()
+                            {
+                                actions.push(GuiAction::ImportCellGemmaDialog);
+                            }
+                        });
+                    });
+
+                    left_ui.add_space(6.0);
+                    let active_ds = &self.cohorts[self.active_cohort_idx];
+                    let baseline = derive_baseline_genes_from_dataset(active_ds, 24);
+                    let prompt_input = CellGemmaPromptInput {
+                        spec: CellGemmaPerturbationSpec {
+                            perturbagen: self.cg_perturbagen.trim().to_string(),
+                            kind: self.cg_kind,
+                            cell_context: self.cg_cell_context.trim().to_string(),
+                            dose_or_condition: (!self.cg_dose.trim().is_empty())
+                                .then(|| self.cg_dose.trim().to_string()),
+                            smiles: (!self.cg_smiles.trim().is_empty())
+                                .then(|| self.cg_smiles.trim().to_string()),
+                            decoder_dataset: (!self.cg_decoder_dataset.trim().is_empty())
+                                .then(|| self.cg_decoder_dataset.trim().to_string()),
+                        },
+                        mean_global_genes: baseline.clone(),
+                        source_genes: baseline,
+                    };
+                    let prompt_preview = build_cellgemma_prompt(&prompt_input)
+                        .unwrap_or_else(|e| format!("Enter a perturbagen to preview prompt ({e})."));
+                    egui::CollapsingHeader::new("Exact Gemma 4 Prompt Preview")
+                        .default_open(false)
+                        .show(left_ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("cg_prompt_preview_scroll")
+                                .max_height(150.0)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(prompt_preview)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(pal.text_muted),
+                                    );
+                                });
+                        });
+                },
+            );
+
+            ui.add_space(gap);
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, total_avail_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |right_ui| {
+                    right_ui.set_max_width(right_w);
+                    right_ui.heading(format!(
+                        "SQLite-Cached CellGemma Predictions ({})",
+                        self.cellgemma_predictions.len()
+                    ));
+                    if self.cellgemma_predictions.is_empty() {
+                        right_ui.group(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "No cached CellGemma predictions yet. Import `examples/cellgemma_dexamethasone_huvec.json` (or run inference against `scripts/cellgemma_server.py` / HF Inference API) to populate this list and score against SigCom LINCS.",
+                                )
+                                .color(pal.text_muted),
+                            );
+                        });
+                        return;
+                    }
+
+                    let preds_snapshot = self.cellgemma_predictions.clone();
+                    right_ui.push_id("cg_cached_scroll", |ui| {
+                        egui::ScrollArea::both()
+                            .max_height((total_avail_h * 0.42).max(165.0))
+                            .show(ui, |ui| {
+                                egui::Grid::new("cg_cached_grid")
+                                    .striped(true)
+                                    .num_columns(6)
+                                    .spacing([8.0, 5.0])
+                                    .show(ui, |ui| {
+                                        ui.strong("Perturbagen");
+                                        ui.strong("Class");
+                                        ui.strong("Context");
+                                        ui.strong("Residual Genes");
+                                        ui.strong("Decoder");
+                                        ui.strong("Actions");
+                                        ui.end_row();
+
+                                        for (idx, p) in preds_snapshot.iter().enumerate() {
+                                            let is_sel = self.selected_cellgemma_idx == idx;
+                                            if ui
+                                                .selectable_label(is_sel, &p.spec.perturbagen)
+                                                .clicked()
+                                            {
+                                                self.selected_cellgemma_idx = idx;
+                                            }
+                                            ui.label(p.spec.kind.label());
+                                            ui.label(&p.spec.cell_context);
+                                            let up = p
+                                                .residual_genes
+                                                .iter()
+                                                .filter(|g| g.direction > 0)
+                                                .count();
+                                            let down = p
+                                                .residual_genes
+                                                .iter()
+                                                .filter(|g| g.direction < 0)
+                                                .count();
+                                            ui.label(format!("+{up} / -{down}"));
+                                            ui.label(
+                                                p.stage2_decoder_used
+                                                    .as_deref()
+                                                    .unwrap_or("Stage 1"),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .small_button("Load & Analyze")
+                                                    .on_hover_text(
+                                                        "Convert prediction to ExpressionDataset and run Core Analysis",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(
+                                                        GuiAction::LoadCellGemmaAsCohort(
+                                                            p.prediction_id.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                                if ui.small_button("Delete").clicked() {
+                                                    actions.push(
+                                                        GuiAction::DeleteCellGemmaPrediction(
+                                                            p.prediction_id.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    });
+
+                    if let Some(sel) = preds_snapshot.get(self.selected_cellgemma_idx) {
+                        right_ui.add_space(6.0);
+                        right_ui.group(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Selected: {} ({}) — ID: {}",
+                                    sel.spec.perturbagen, sel.spec.cell_context, sel.prediction_id
+                                ))
+                                .strong(),
+                            );
+                            if !sel.mechanism_of_action.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(&sel.mechanism_of_action)
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                );
+                            }
+                            ui.label(
+                                RichText::new("Residual Gene Tokens (click any gene to inspect in Pathway Atlas):")
+                                    .size(11.0),
+                            );
+                            ui.push_id("cg_tokens_scroll", |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height((total_avail_h * 0.36).max(120.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for tok in &sel.residual_genes {
+                                                let sign = if tok.direction >= 0 { "+" } else { "-" };
+                                                let fc_note = tok
+                                                    .predicted_log2_fc
+                                                    .filter(|v| v.is_finite())
+                                                    .map(|v| format!(" ({v:+.2})"))
+                                                    .unwrap_or_default();
+                                                let color = if tok.direction >= 0 {
+                                                    pal.expr_up
+                                                } else {
+                                                    pal.inhibited_strong
+                                                };
+                                                let btn = egui::Button::new(
+                                                    RichText::new(format!(
+                                                        "{sign}{}{fc_note}",
+                                                        tok.symbol
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(color),
+                                                );
+                                                if ui.add(btn).clicked() {
+                                                    actions.push(GuiAction::JumpToGene {
+                                                        symbol: tok.symbol.clone(),
+                                                        pathway_id: None,
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    });
+                            });
+                        });
+                    }
+                },
+            );
+        });
+    }
+
     fn render_open_streams_tab(
         &self,
         ui: &mut Ui,
@@ -5816,6 +6412,14 @@ impl CausalAtlasApp {
                             self.db_stats.cached_analysis_reports,
                             self.analysis_cache_hits,
                             self.analysis_cache_misses
+                        ));
+                        ui.end_row();
+
+                        ui.label("Cached CellGemma Predictions:");
+                        ui.label(format!(
+                            "{} SQLite-persisted predictions ({})",
+                            self.db_stats.cached_cellgemma_predictions,
+                            DEFAULT_CELLGEMMA_MODEL_ID
                         ));
                         ui.end_row();
                     });
@@ -6107,6 +6711,15 @@ impl CausalAtlasApp {
             }
             CaPaletteAction::ExportPerturbationSynergyCsv => {
                 actions.push(GuiAction::ExportPerturbationSynergyCsvDialog);
+            }
+            CaPaletteAction::TabCellGemmaStudio => {
+                self.active_tab = WorkbenchTab::PhenotypeDrugMatch;
+                self.phenotype_subtab = PhenotypeDrugSubTab::CellGemmaStudio;
+            }
+            CaPaletteAction::ImportCellGemmaFile => {
+                self.active_tab = WorkbenchTab::PhenotypeDrugMatch;
+                self.phenotype_subtab = PhenotypeDrugSubTab::CellGemmaStudio;
+                actions.push(GuiAction::ImportCellGemmaDialog);
             }
             CaPaletteAction::ToggleAbout => actions.push(GuiAction::ToggleAbout),
         }
@@ -7163,6 +7776,88 @@ mod tests {
         assert!(app.show_command_palette);
         send_key(&mut app, egui::Key::Escape, false);
         assert!(!app.show_command_palette);
+
+        drop(app);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db_path.display(), suffix));
+        }
+    }
+
+    #[test]
+    fn cellgemma_studio_imports_fixture_scores_reverser_and_loads_cohort() {
+        let ctx = egui::Context::default();
+        let db_path = std::env::temp_dir().join(format!(
+            "ca_cellgemma_gui_test_{}.sqlite3",
+            std::process::id()
+        ));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db_path.display(), suffix));
+        }
+        let mut app = CausalAtlasApp::new_headless(&ctx, db_path.clone());
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fixture = manifest_dir
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("cellgemma_dexamethasone_huvec.json");
+        let pred = import_cellgemma_file(&mut app.db, &fixture, None, true)
+            .expect("import CellGemma fixture into app SQLite");
+        assert_eq!(pred.prediction_id, "CGEMMA_EXAMPLE_DEX_HUVEC");
+        app.refresh_from_sqlite();
+
+        assert_eq!(app.cellgemma_predictions.len(), 1);
+        assert_eq!(app.db_stats.cached_cellgemma_predictions, 1);
+
+        // Registered CellGemma signature is scored on the HUVEC + TNF cohort as a Reverser.
+        let cg_hit = app.reports[0]
+            .perturbation_matches
+            .iter()
+            .find(|h| h.signature_id == "CGEMMA_EXAMPLE_DEX_HUVEC")
+            .expect("CellGemma prediction scored in perturbation_matches");
+        assert!(
+            cg_hit.connectivity_score < -25.0,
+            "Expected CellGemma fixture to score as Reverser, got {}",
+            cg_hit.connectivity_score
+        );
+
+        // Open CellGemma Studio via Ctrl+K and render a headless frame cleanly.
+        let send_key = |app: &mut CausalAtlasApp, key: egui::Key, ctrl: bool| {
+            let mods = if ctrl {
+                egui::Modifiers::CTRL
+            } else {
+                egui::Modifiers::NONE
+            };
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1400.0, 900.0),
+            ));
+            raw.modifiers = mods;
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            });
+            let _ = ctx.run(raw, |c| app.render_ui_frame(c));
+        };
+        send_key(&mut app, egui::Key::K, true);
+        app.command_palette_query = "open perturbation studio".to_string();
+        send_key(&mut app, egui::Key::Enter, false);
+        assert_eq!(app.active_tab, WorkbenchTab::PhenotypeDrugMatch);
+        assert_eq!(app.phenotype_subtab, PhenotypeDrugSubTab::CellGemmaStudio);
+
+        // Load prediction as active analyzed cohort.
+        let prev_cohorts = app.cohorts.len();
+        app.apply_action(
+            &ctx,
+            GuiAction::LoadCellGemmaAsCohort("CGEMMA_EXAMPLE_DEX_HUVEC".to_string()),
+        );
+        assert_eq!(app.cohorts.len(), prev_cohorts + 1);
+        assert_eq!(app.active_cohort_idx, prev_cohorts);
+        assert!(app.current_report().summary.active_genes >= 10);
 
         drop(app);
         for suffix in ["", "-wal", "-shm"] {

@@ -84,3 +84,13 @@ Bins with $d \ge P$ are pre-accumulated outside the permutation loop. This elimi
 
 - **MAP Propagation (`canonical.rs::simulate_map`)**: Propagates observed expression anchors `(fc / 3.0).tanh()` and pinned user/drug clamps `[-1.0, +1.0]` along signed pathway edges over `map_iterations` steps with `map_damping`.
 - **SVG Node-Box Edge Clipping (`ca-app/src/svg_export.rs`)**: Each node renders as a `74x30` rounded `<rect>` centered at `(cx, cy)` (`[cx ± 37, cy ± 15]`). Prior to emitting `<path d="M sx sy Q mx my ex ey">`, both endpoints are clipped via ray-box intersection along the Quadratic Bezier endpoint tangents `(mx - cx, my - cy)` against `[cx ± (37 + 1.2), cy ± (15 + 1.2)]` so `#arrow-act` and `#arrow-inh` markers render cleanly outside node borders, accompanied by a `<linearGradient>` MAP activity colorbar legend.
+
+---
+
+## 7. CellGemma Two-Stage Residual Integration (`ca_core::cellgemma`)
+
+- **Stage 1 Prompt & Residual Parsing**: `build_cellgemma_prompt` serializes perturbation metadata and top baseline expressed genes (`derive_baseline_genes_from_dataset`) into CellGemma's strict Gemma 4 turn structure (`<bos><|turn>user ... Source: ... Mean Global prediction: ... <turn|>\n<|turn>model\n`). `parse_stage1_residual_tokens` extracts and deduplicates signed residual tokens (`+GENE` / `-GENE`), preserving ordinal importance rank $r \in \{1, \dots, R\}$.
+- **Stage 2 Continuous Mapping & Rank-Decayed Fallback**: When Stage 2 `ExpressionDecoder` outputs (`predicted_log2_fc`) are available, `prediction_to_expression_dataset` preserves them directly. When only Stage 1 ordinal residual tokens are present, token rank $r$ is mapped deterministically to a monotonic signed pseudo-fold-change:
+  $$\widehat{\log_2 \mathrm{FC}}_r = \operatorname{dir}_r \cdot \left(1.05 + (M_{\max} - 1.05)\left(1 - \frac{r - 1}{\max(R - 1, 1)}\right)\right), \qquad M_{\max} \in [1.5, 4.0]$$
+  so `ca-core` URA, MAP, CNA, and CMap scoring remain strictly *in-silico* hypothesis-generating tools rather than replicate wet-lab Wald test equivalents.
+- **CMap Signature Registration**: `prediction_to_perturbation_signature` projects residual gene sets and genetic perturbation target clamps into `KnowledgeGraph::signatures` stored in SQLite WAL (`cellgemma_predictions` + `perturbation_signatures`), enabling candidate Reverser/Mimicker connectivity scoring alongside empirical SigCom LINCS profiles.

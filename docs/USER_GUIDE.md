@@ -98,9 +98,18 @@ You can also fine-tune `|log2FC|` (`0.25–3.0`), `Max FDR` (`0.0001–0.25`, lo
   - Click any row to inspect shortest signed multi-hop causal paths (`K = 1..3`) from root regulators (even when transcriptionally unchanged, such as `SOST` in Cohort 3) to measured dataset DEGs.
 
 ### Pillar 4: Phenotype & Drug Match (`4`)
-- **Multi-Cohort Comparison & Drug Reversers**: Compare Activation Z-scores across all loaded cohorts (`Upstream Regulators`, `Canonical Pathways`, `Downstream Effects`) alongside ranked **SigCom LINCS** perturbation connectivity scores (`Reverser <= -25` vs. `Mimicker >= +25`), with 1-click **Rescue** into Pathway Atlas.
+- **Multi-Cohort Comparison & Drug Reversers**: Compare Activation Z-scores across all loaded cohorts (`Upstream Regulators`, `Canonical Pathways`, `Downstream Effects`) alongside ranked **SigCom LINCS** & **CellGemma** perturbation connectivity scores (`Reverser <= -25` vs. `Mimicker >= +25`), with 1-click **Rescue** into Pathway Atlas.
 - **Downstream Effects TreeMap**: Interactive hierarchical GO / Open Targets TreeMap sized by `-log10(P)` and colored by Activation Z, with **Export TreeMap SVG**.
 - **Regulator Effects (3-Tier Flow)**: Zoomable causal flow explorer linking Upstream Regulators → shared consistent DEGs → Downstream Biological Processes / Diseases.
+- **CellGemma Studio**: In-silico perturbation hypothesis generator & SQLite prediction cache (`google/cellgemma-e4b`). Preview exact Gemma 4 residual prompts from the active cohort, query a local HTTP sidecar ([`scripts/cellgemma_server.py`](../scripts/cellgemma_server.py)) or Hugging Face Inference API (`HF_TOKEN`), import pre-computed Stage 1 (`+GENE`/`-GENE`) or Stage 2 (`log2FC`) JSON/TSV outputs (such as [`examples/cellgemma_dexamethasone_huvec.json`](../examples/cellgemma_dexamethasone_huvec.json)), inspect residual gene tokens, and click **Load & Analyze** to evaluate predicted perturbation responses through the full `ca-core` pathway/URA/CNA pipeline.
+
+CLI equivalents:
+```bash
+causal-atlas cellgemma prompt --perturbagen Dexamethasone --cell-context HUVEC
+causal-atlas cellgemma import --file examples/cellgemma_dexamethasone_huvec.json
+causal-atlas cellgemma list
+causal-atlas cellgemma analyze --id CGEMMA_EXAMPLE_DEX_HUVEC --output cellgemma_report.json
+```
 
 ### Pillar 5: Knowledge Databases (`5`)
 Monitor SQLite WAL file footprint, cached pathway/coordinate/edge counts, analysis cache hit/miss telemetry, live sync logs, and trigger full or per-stream ETag/SHA-256 updates (`WikiPathways GPML`, `Reactome GMT`, `OmniPath`, `CollecTRI`, `SIGNOR 3.0`, `Pathway Commons`, `STRING v12`, `GO GAF`, `Open Targets v4`, `SigCom LINCS`), local archive imports, `.ca-kb.json.gz` snapshots, cache clear, or `SQLite VACUUM`.

@@ -10,7 +10,9 @@
 
 ## Clean-Room & Bundled Architecture
 
-- **100% Independent Implementation**: Built from peer-reviewed statistical and graph-theoretic publications ([Krämer et al., 2014, PMC3928520](https://pmc.ncbi.nlm.nih.gov/articles/PMC3928520/); [Benjamini & Hochberg, 1995](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x); [Lamb et al., 2006](https://doi.org/10.1126/science.1132939)) without referencing proprietary SDKs, APIs, or commercial knowledge bases.
+- **Clean-Room Independence & Optional ML Extension**:
+  - **100% Standalone Pure-Rust Core**: Built from peer-reviewed statistical and graph-theoretic publications ([Krämer et al., 2014, PMC3928520](https://pmc.ncbi.nlm.nih.gov/articles/PMC3928520/); [Benjamini & Hochberg, 1995](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x); [Lamb et al., 2006](https://doi.org/10.1126/science.1132939)) without referencing proprietary SDKs, APIs, or commercial knowledge bases.
+  - **CellGemma (`google/cellgemma-e4b`, Apache-2.0) Integration**: Optional two-stage *in-silico* perturbation prediction adapter (`ca_core::cellgemma`, `ca_streams::cellgemma_client`) supporting Stage 1 ranked residual gene tokens (`+GENE`/`-GENE`), Stage 2 continuous `log2FC` vectors, SQLite WAL caching (`cellgemma_predictions`), automatic `PerturbationSignature` registration, local/Hugging Face HTTP inference (optional GPU helper [`scripts/cellgemma_server.py`](scripts/cellgemma_server.py)), and offline JSON/TSV fixture imports ([`examples/cellgemma_dexamethasone_huvec.json`](examples/cellgemma_dexamethasone_huvec.json)). Compiles and runs offline in pure Rust with zero Python/GPU runtime requirements.
 - **Zero External Runtime Dependencies**:
   - Enforces `#![forbid(unsafe_code)]` across `ca-core`, `ca-streams`, and all `ca-app` UI/export modules (`ca-app/src/main.rs` uses `#![deny(unsafe_code)]` with a single bounded `AttachConsole` call on Windows CLI invocations).
   - Statically bundles SQLite 3 (`rusqlite` with `bundled` feature) in **WAL (`Write-Ahead Logging`)** mode — no external system `libsqlite3`, R, Python, Java, or OpenSSL required.
@@ -63,6 +65,7 @@ Subcommands:
 - `diff [--input-a <PATH>] [--input-b <PATH>] [--json-out <PATH>] [--csv-out <PATH>] [--fc-cutoff <F64>] [--fdr-cutoff <F64>]`: Compare two perturbation/cohort conditions and export a **Regulator Rank-Comparison Diff Digest** (ranks, rank shifts, `delta_z`, direction flips, Spearman `rho`) as JSON and/or CSV
 - `rescue-screen [--input <PATH>] [--pathway <ID>] [--json-out <PATH>] [--csv-out <PATH>] [--fc-cutoff <F64>] [--fdr-cutoff <F64>]`: Screen every node of a canonical pathway under `±1.0` MAP clamps and export ranked single-node attenuation targets as JSON and/or CSV
 - `synergy-screen [--input <PATH>] [--top <N>] [--json-out <PATH>] [--csv-out <PATH>] [--fc-cutoff <F64>] [--fdr-cutoff <F64>]`: Screen top candidate Reverser pairs for complementary DEG coverage, target non-redundancy, and combined MAP clamp synergy as JSON and/or CSV
+- `cellgemma <prompt|predict|import|list|analyze>`: Format strict Gemma 4 residual prompts, run cached HTTP inference against local [`scripts/cellgemma_server.py`](scripts/cellgemma_server.py) or Hugging Face Inference (`HF_TOKEN`), import pre-computed Stage 1/2 predictions into SQLite WAL, and run full `ca-core` causal analysis or Regulator Rank Diff comparisons against predicted perturbation states (*candidate computational hypotheses requiring experimental validation*)
 
 ```bash
 # 1. Run all unit & headless validation tests across the workspace

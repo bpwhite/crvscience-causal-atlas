@@ -1,0 +1,33 @@
+{
+  "prediction_id": "CGEMMA_EXAMPLE_DEX_HUVEC",
+  "model_id": "google/cellgemma-e4b",
+  "spec": {
+    "perturbagen": "Dexamethasone",
+    "kind": "SmallMoleculeCompound",
+    "cell_context": "HUVEC",
+    "dose_or_condition": "1 uM / 6h (in-silico offline example fixture)",
+    "smiles": "C[C@@H]1C[C@H]2[C@@H]3CCC4=CC(=O)C=C[C@@]4(C)[C@]3(F)[C@@H](O)C[C@@]2(C)[C@]1(O)C(=O)CO",
+    "decoder_dataset": "l1000"
+  },
+  "mechanism_of_action": "Offline CellGemma-format example fixture (glucocorticoid NF-kB transrepression hypothesis)",
+  "stage1_raw_tokens": "+TSC22D3 +NFKBIA +DUSP1 +FKBP5 +KLF2 -ICAM1 -VCAM1 -SELE -IL6 -CXCL8 -CCL2 -PTGS2 -MMP9 -IL1B",
+  "residual_genes": [
+    { "symbol": "TSC22D3", "direction": 1, "rank": 1, "predicted_log2_fc": 3.12 },
+    { "symbol": "NFKBIA", "direction": 1, "rank": 2, "predicted_log2_fc": 2.48 },
+    { "symbol": "DUSP1", "direction": 1, "rank": 3, "predicted_log2_fc": 2.15 },
+    { "symbol": "FKBP5", "direction": 1, "rank": 4, "predicted_log2_fc": 1.94 },
+    { "symbol": "KLF2", "direction": 1, "rank": 5, "predicted_log2_fc": 1.78 },
+    { "symbol": "ICAM1", "direction": -1, "rank": 6, "predicted_log2_fc": -3.45 },
+    { "symbol": "VCAM1", "direction": -1, "rank": 7, "predicted_log2_fc": -3.22 },
+    { "symbol": "SELE", "direction": -1, "rank": 8, "predicted_log2_fc": -3.68 },
+    { "symbol": "IL6", "direction": -1, "rank": 9, "predicted_log2_fc": -2.84 },
+    { "symbol": "CXCL8", "direction": -1, "rank": 10, "predicted_log2_fc": -3.10 },
+    { "symbol": "CCL2", "direction": -1, "rank": 11, "predicted_log2_fc": -2.61 },
+    { "symbol": "PTGS2", "direction": -1, "rank": 12, "predicted_log2_fc": -2.35 },
+    { "symbol": "MMP9", "direction": -1, "rank": 13, "predicted_log2_fc": -2.08 },
+    { "symbol": "IL1B", "direction": -1, "rank": 14, "predicted_log2_fc": -2.29 }
+  ],
+  "stage2_decoder_used": "l1000",
+  "source_url": "https://huggingface.co/google/cellgemma-e4b",
+  "created_at_unix": 1733000000
+}

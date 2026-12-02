@@ -265,27 +265,36 @@ pub fn run_headless_tui(report: &CoreAnalysisReport) -> io::Result<()> {
                             Cell::from(p.kind.label()),
                             Cell::from(format!("{:+.1}", p.connectivity_score)),
                             Cell::from(p.mode.as_str()),
+                            Cell::from(p.source_db.as_str()),
                             Cell::from(p.mechanism_of_action.as_str()),
                         ])
                     });
                     let tbl = Table::new(
                         rows,
                         [
-                            Constraint::Length(28),
-                            Constraint::Length(18),
-                            Constraint::Length(10),
-                            Constraint::Length(28),
-                            Constraint::Percentage(35),
+                            Constraint::Length(24),
+                            Constraint::Length(16),
+                            Constraint::Length(8),
+                            Constraint::Length(24),
+                            Constraint::Length(22),
+                            Constraint::Percentage(28),
                         ],
                     )
                     .header(
-                        Row::new(["Perturbagen", "Class", "Score", "Direction", "Mechanism"])
-                            .style(Style::default().add_modifier(Modifier::BOLD)),
+                        Row::new([
+                            "Perturbagen",
+                            "Class",
+                            "Score",
+                            "Direction",
+                            "Source",
+                            "Mechanism",
+                        ])
+                        .style(Style::default().add_modifier(Modifier::BOLD)),
                     )
                     .block(
                         Block::default()
                             .borders(Borders::ALL)
-                            .title("SigCom LINCS Open Perturbation Connectivity"),
+                            .title("Open Perturbation Connectivity (SigCom LINCS & CellGemma)"),
                     );
                     f.render_widget(tbl, chunks[2]);
                 }
