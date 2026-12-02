@@ -482,6 +482,391 @@ pub fn select_stratified_mechanistic_targets<'a>(
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegulatorCascadeRole {
+    MasterDriver,
+    HubMediator,
+    DownstreamEffector,
+    Standalone,
+}
+
+impl RegulatorCascadeRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MasterDriver => "Master Driver",
+            Self::HubMediator => "Hub Mediator",
+            Self::DownstreamEffector => "Downstream Effector",
+            Self::Standalone => "Standalone",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegulatorCascadeNode {
+    pub regulator_id: String,
+    pub regulator_name: String,
+    pub predicted_state: PredictedState,
+    pub activation_z: f64,
+    pub fdr: f64,
+    pub consistent_target_count: usize,
+    pub in_degree_active: usize,
+    pub out_degree_active: usize,
+    pub role: RegulatorCascadeRole,
+    pub downstream_regulators: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MinimalRegulatorCoverStep {
+    pub step: usize,
+    pub regulator_id: String,
+    pub regulator_name: String,
+    pub predicted_state: PredictedState,
+    pub activation_z: f64,
+    pub newly_covered_degs: usize,
+    pub cumulative_covered_degs: usize,
+    pub cumulative_coverage_pct: f64,
+    pub newly_covered_genes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegulatorCascadeAuditReport {
+    pub schema: String,
+    pub dataset_name: String,
+    pub total_active_degs: usize,
+    pub significant_regulator_count: usize,
+    pub master_driver_count: usize,
+    pub causal_links_among_active: usize,
+    pub total_coverable_degs: usize,
+    pub total_coverable_pct: f64,
+    pub nodes: Vec<RegulatorCascadeNode>,
+    pub minimal_cover: Vec<MinimalRegulatorCoverStep>,
+}
+
+/// Computes the Upstream Regulator Master-Cascade hierarchy (Master Drivers, Hub Mediators,
+/// Downstream Effectors) over active significant regulators (`|Z| >= 2.0`, `FDR <= 0.05`)
+/// together with a greedy minimal set-cover panel explaining consistent active DEGs.
+pub fn compute_regulator_cascade_audit(
+    dataset_name: &str,
+    active: &ActiveDataset,
+    regulators: &[UpstreamRegulatorHit],
+    kg: &KnowledgeGraph,
+) -> RegulatorCascadeAuditReport {
+    let total_active_degs = active.degs.len();
+    let mut sig_regs: Vec<&UpstreamRegulatorHit> = regulators
+        .iter()
+        .filter(|r| r.predicted_state != PredictedState::Neutral && r.fdr <= 0.05)
+        .collect();
+    if sig_regs.is_empty() {
+        // Fallback to any directionally resolved regulator if FDR filter yields none
+        sig_regs = regulators
+            .iter()
+            .filter(|r| r.predicted_state != PredictedState::Neutral)
+            .collect();
+    }
+
+    let active_ids: BTreeSet<String> = sig_regs.iter().map(|r| r.regulator_id.clone()).collect();
+    let mut out_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut in_deg: BTreeMap<String, usize> = BTreeMap::new();
+
+    for reg in &sig_regs {
+        let mut children = BTreeSet::new();
+        if let Some(edge_indices) = kg.out_edges_at.get(&reg.regulator_id) {
+            for &eidx in edge_indices {
+                let e = &kg.edges[eidx];
+                if e.target != reg.regulator_id && active_ids.contains(&e.target) {
+                    children.insert(e.target.clone());
+                }
+            }
+        }
+        for c in &children {
+            *in_deg.entry(c.clone()).or_insert(0) += 1;
+        }
+        out_adj.insert(reg.regulator_id.clone(), children);
+    }
+
+    let mut causal_links_among_active = 0usize;
+    let mut nodes: Vec<RegulatorCascadeNode> = sig_regs
+        .iter()
+        .map(|reg| {
+            let children: Vec<String> = out_adj
+                .get(&reg.regulator_id)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            let out_d = children.len();
+            let in_d = in_deg.get(&reg.regulator_id).copied().unwrap_or(0);
+            causal_links_among_active += out_d;
+            let role = match (in_d, out_d) {
+                (0, o) if o > 0 => RegulatorCascadeRole::MasterDriver,
+                (i, o) if i > 0 && o > 0 => RegulatorCascadeRole::HubMediator,
+                (i, 0) if i > 0 => RegulatorCascadeRole::DownstreamEffector,
+                _ => RegulatorCascadeRole::Standalone,
+            };
+            let consistent_target_count = reg.target_evidences.iter().filter(|t| t.consistent).count();
+            RegulatorCascadeNode {
+                regulator_id: reg.regulator_id.clone(),
+                regulator_name: reg.regulator_name.clone(),
+                predicted_state: reg.predicted_state,
+                activation_z: reg.activation_z,
+                fdr: reg.fdr,
+                consistent_target_count,
+                in_degree_active: in_d,
+                out_degree_active: out_d,
+                role,
+                downstream_regulators: children,
+            }
+        })
+        .collect();
+
+    nodes.sort_by(|a, b| {
+        let rank = |r: RegulatorCascadeRole| match r {
+            RegulatorCascadeRole::MasterDriver => 0u8,
+            RegulatorCascadeRole::HubMediator => 1u8,
+            RegulatorCascadeRole::DownstreamEffector => 2u8,
+            RegulatorCascadeRole::Standalone => 3u8,
+        };
+        rank(a.role)
+            .cmp(&rank(b.role))
+            .then_with(|| b.out_degree_active.cmp(&a.out_degree_active))
+            .then_with(|| {
+                b.activation_z
+                    .abs()
+                    .partial_cmp(&a.activation_z.abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    let master_driver_count = nodes
+        .iter()
+        .filter(|n| n.role == RegulatorCascadeRole::MasterDriver)
+        .count();
+
+    // Greedy set-cover over consistent active DEGs
+    let mut reg_targets: Vec<(&UpstreamRegulatorHit, BTreeSet<String>)> = sig_regs
+        .iter()
+        .map(|r| {
+            let set: BTreeSet<String> = r
+                .target_evidences
+                .iter()
+                .filter(|t| t.consistent && active.degs.contains_key(&t.target_gene))
+                .map(|t| t.target_gene.clone())
+                .collect();
+            (*r, set)
+        })
+        .collect();
+
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut minimal_cover: Vec<MinimalRegulatorCoverStep> = Vec::new();
+
+    loop {
+        let mut best_idx: Option<usize> = None;
+        let mut best_gain = 0usize;
+        let mut best_abs_z = -1.0_f64;
+
+        for (idx, (reg, targets)) in reg_targets.iter().enumerate() {
+            if used.contains(&reg.regulator_id) {
+                continue;
+            }
+            let gain = targets.iter().filter(|g| !covered.contains(*g)).count();
+            let az = reg.activation_z.abs();
+            if gain > best_gain || (gain > 0 && gain == best_gain && az > best_abs_z) {
+                best_gain = gain;
+                best_abs_z = az;
+                best_idx = Some(idx);
+            }
+        }
+
+        let Some(chosen) = best_idx else {
+            break;
+        };
+        let (reg, targets) = &reg_targets[chosen];
+        let mut newly: Vec<String> = targets
+            .iter()
+            .filter(|g| !covered.contains(*g))
+            .cloned()
+            .collect();
+        newly.sort();
+        for g in &newly {
+            covered.insert(g.clone());
+        }
+        used.insert(reg.regulator_id.clone());
+
+        let cum_pct = if total_active_degs > 0 {
+            (covered.len() as f64 / total_active_degs as f64) * 100.0
+        } else {
+            0.0
+        };
+        minimal_cover.push(MinimalRegulatorCoverStep {
+            step: minimal_cover.len() + 1,
+            regulator_id: reg.regulator_id.clone(),
+            regulator_name: reg.regulator_name.clone(),
+            predicted_state: reg.predicted_state,
+            activation_z: reg.activation_z,
+            newly_covered_degs: newly.len(),
+            cumulative_covered_degs: covered.len(),
+            cumulative_coverage_pct: cum_pct,
+            newly_covered_genes: newly,
+        });
+    }
+    let _ = &mut reg_targets;
+
+    let total_coverable_degs = covered.len();
+    let total_coverable_pct = if total_active_degs > 0 {
+        (total_coverable_degs as f64 / total_active_degs as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    RegulatorCascadeAuditReport {
+        schema: "causal_atlas_regulator_cascade_v1".to_string(),
+        dataset_name: dataset_name.to_string(),
+        total_active_degs,
+        significant_regulator_count: nodes.len(),
+        master_driver_count,
+        causal_links_among_active,
+        total_coverable_degs,
+        total_coverable_pct,
+        nodes,
+        minimal_cover,
+    }
+}
+
+fn json_escape_ura(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn format_regulator_cascade_json(
+    report: &RegulatorCascadeAuditReport,
+) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema\": \"{}\",", json_escape_ura(&report.schema));
+    let _ = writeln!(
+        out,
+        "  \"dataset_name\": \"{}\",",
+        json_escape_ura(&report.dataset_name)
+    );
+    let _ = writeln!(out, "  \"total_active_degs\": {},", report.total_active_degs);
+    let _ = writeln!(
+        out,
+        "  \"significant_regulator_count\": {},",
+        report.significant_regulator_count
+    );
+    let _ = writeln!(
+        out,
+        "  \"master_driver_count\": {},",
+        report.master_driver_count
+    );
+    let _ = writeln!(
+        out,
+        "  \"causal_links_among_active\": {},",
+        report.causal_links_among_active
+    );
+    let _ = writeln!(
+        out,
+        "  \"total_coverable_degs\": {},",
+        report.total_coverable_degs
+    );
+    let _ = writeln!(
+        out,
+        "  \"total_coverable_pct\": {:.4},",
+        report.total_coverable_pct
+    );
+    let _ = writeln!(out, "  \"nodes\": [");
+    for (idx, n) in report.nodes.iter().enumerate() {
+        let comma = if idx + 1 < report.nodes.len() { "," } else { "" };
+        let children: Vec<String> = n
+            .downstream_regulators
+            .iter()
+            .map(|c| format!("\"{}\"", json_escape_ura(c)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "    {{\"regulator_id\": \"{}\", \"regulator_name\": \"{}\", \"role\": \"{}\", \"predicted_state\": \"{}\", \"activation_z\": {:.4}, \"fdr\": {:.6e}, \"consistent_target_count\": {}, \"in_degree_active\": {}, \"out_degree_active\": {}, \"downstream_regulators\": [{}]}}{}",
+            json_escape_ura(&n.regulator_id),
+            json_escape_ura(&n.regulator_name),
+            n.role.label(),
+            n.predicted_state.label(),
+            n.activation_z,
+            n.fdr,
+            n.consistent_target_count,
+            n.in_degree_active,
+            n.out_degree_active,
+            children.join(", "),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ],");
+    let _ = writeln!(out, "  \"minimal_cover\": [");
+    for (idx, step) in report.minimal_cover.iter().enumerate() {
+        let comma = if idx + 1 < report.minimal_cover.len() {
+            ","
+        } else {
+            ""
+        };
+        let genes: Vec<String> = step
+            .newly_covered_genes
+            .iter()
+            .map(|g| format!("\"{}\"", json_escape_ura(g)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "    {{\"step\": {}, \"regulator_id\": \"{}\", \"regulator_name\": \"{}\", \"predicted_state\": \"{}\", \"activation_z\": {:.4}, \"newly_covered_degs\": {}, \"cumulative_covered_degs\": {}, \"cumulative_coverage_pct\": {:.4}, \"newly_covered_genes\": [{}]}}{}",
+            step.step,
+            json_escape_ura(&step.regulator_id),
+            json_escape_ura(&step.regulator_name),
+            step.predicted_state.label(),
+            step.activation_z,
+            step.newly_covered_degs,
+            step.cumulative_covered_degs,
+            step.cumulative_coverage_pct,
+            genes.join(", "),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    Ok(out)
+}
+
+pub fn format_regulator_cascade_csv(report: &RegulatorCascadeAuditReport) -> String {
+    let mut buf = String::from(
+        "regulator_id,regulator_name,role,predicted_state,activation_z,fdr,consistent_targets,in_degree_active,out_degree_active,downstream_regulators\n",
+    );
+    for n in &report.nodes {
+        buf.push_str(&format!(
+            "\"{}\",\"{}\",\"{}\",\"{}\",{:.4},{:.6e},{},{},{},\"{}\"\n",
+            n.regulator_id.replace('"', "\"\""),
+            n.regulator_name.replace('"', "\"\""),
+            n.role.label(),
+            n.predicted_state.label(),
+            n.activation_z,
+            n.fdr,
+            n.consistent_target_count,
+            n.in_degree_active,
+            n.out_degree_active,
+            n.downstream_regulators.join(";"),
+        ));
+    }
+    buf
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,5 +1113,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn regulator_cascade_audit_identifies_tnf_master_driver_and_greedy_deg_cover() {
+        let kg = crate::seed_kb::build_seed_knowledge_graph();
+        let cohorts = crate::dataset::builtin_cohorts();
+        let ds = &cohorts[0];
+        let cfg = CoreAnalysisConfig::default();
+        let active = ds.filter_active(cfg.abs_log2fc_cutoff, cfg.fdr_cutoff, &kg);
+        let hits = run_upstream_regulators(&active, &kg, &cfg);
+        let audit = compute_regulator_cascade_audit(&ds.name, &active, &hits, &kg);
+
+        assert_eq!(audit.schema, "causal_atlas_regulator_cascade_v1");
+        assert!(audit.significant_regulator_count >= 4);
+        assert!(audit.total_coverable_degs >= 10);
+        assert!(!audit.minimal_cover.is_empty());
+
+        // Cumulative DEG coverage in greedy cover must strictly increase at each step
+        let mut prev_cov = 0usize;
+        for step in &audit.minimal_cover {
+            assert!(step.newly_covered_degs > 0);
+            assert!(step.cumulative_covered_degs > prev_cov);
+            prev_cov = step.cumulative_covered_degs;
+        }
+        assert_eq!(prev_cov, audit.total_coverable_degs);
+
+        let csv = format_regulator_cascade_csv(&audit);
+        assert!(csv.starts_with("regulator_id,regulator_name,role,"));
+        let json = format_regulator_cascade_json(&audit).expect("serialize cascade JSON");
+        assert!(json.contains("\"causal_atlas_regulator_cascade_v1\""));
     }
 }

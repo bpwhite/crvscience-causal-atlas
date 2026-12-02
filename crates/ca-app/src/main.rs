@@ -24,8 +24,10 @@ mod tui;
 
 use ca_core::{
     build_cellgemma_prompt, builtin_cohorts, compute_pathway_crosstalk,
-    compute_regulator_rank_diff, derive_baseline_genes_from_dataset, format_pathway_crosstalk_csv,
+    compute_regulator_cascade_audit, compute_regulator_rank_diff,
+    derive_baseline_genes_from_dataset, format_pathway_crosstalk_csv,
     format_pathway_crosstalk_json, format_pathway_rescue_csv, format_pathway_rescue_json,
+    format_regulator_cascade_csv, format_regulator_cascade_json,
     format_perturbation_synergy_csv, format_perturbation_synergy_json,
     format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table,
     prediction_to_expression_dataset, run_core_analysis, screen_pathway_clamps_in_kg,
@@ -195,6 +197,25 @@ enum Commands {
         #[arg(long, default_value = "pathway_crosstalk.json")]
         json_out: PathBuf,
         /// Optional output CSV path for pairwise pathway crosstalk edges
+        #[arg(long)]
+        csv_out: Option<PathBuf>,
+        /// Minimum |log2FC| cutoff
+        #[arg(long, default_value_t = 1.0)]
+        fc_cutoff: f64,
+        /// Maximum BH-FDR cutoff
+        #[arg(long, default_value_t = 0.05)]
+        fdr_cutoff: f64,
+    },
+
+    /// Audit upstream master-regulator causal hierarchy & greedy minimal DEG set-cover panel
+    MasterRegulators {
+        /// Optional path to differential expression CSV/TSV (defaults to built-in cohort 0)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Output JSON path for master-regulator cascade & set-cover audit
+        #[arg(long, default_value = "master_regulators_cascade.json")]
+        json_out: PathBuf,
+        /// Optional output CSV path for ranked regulator cascade hierarchy
         #[arg(long)]
         csv_out: Option<PathBuf>,
         /// Minimum |log2FC| cutoff
@@ -1102,6 +1123,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Saved Pathway Crosstalk CSV -> {}", csv_path.display());
             }
         }
+        Commands::MasterRegulators {
+            input,
+            json_out,
+            csv_out,
+            fc_cutoff,
+            fdr_cutoff,
+        } => {
+            let mut store = open_seeded_db(&db_path)?;
+            let graph = store.load_knowledge_graph()?;
+            let (dataset, cfg, report) =
+                load_dataset_and_report(&mut store, &graph, input, fc_cutoff, fdr_cutoff)?;
+            let active = dataset.filter_active(cfg.abs_log2fc_cutoff, cfg.fdr_cutoff, &graph);
+            let audit = compute_regulator_cascade_audit(
+                &dataset.name,
+                &active,
+                &report.upstream_regulators,
+                &graph,
+            );
+            let json_txt = format_regulator_cascade_json(&audit)?;
+            std::fs::write(&json_out, json_txt)?;
+            println!(
+                "Saved Master-Regulator Cascade Audit ({} | {} sig regulators | {} master drivers | {}/{} DEGs covered [{:.1}%]) -> {}",
+                audit.dataset_name,
+                audit.significant_regulator_count,
+                audit.master_driver_count,
+                audit.total_coverable_degs,
+                audit.total_active_degs,
+                audit.total_coverable_pct,
+                json_out.display()
+            );
+            if let Some(csv_path) = csv_out {
+                std::fs::write(&csv_path, format_regulator_cascade_csv(&audit))?;
+                println!("Saved Master-Regulator Cascade CSV -> {}", csv_path.display());
+            }
+        }
         Commands::Cellgemma { action } => {
             let mut store = open_seeded_db(&db_path)?;
             match action {
@@ -1496,6 +1552,34 @@ mod tests {
                 assert!((min_jaccard - 0.12).abs() < 1e-9);
                 assert_eq!(json_out, PathBuf::from("ct.json"));
                 assert_eq!(csv_out, Some(PathBuf::from("ct.csv")));
+            }
+            other => panic!("Unexpected parsed command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_master_regulators_subcommand_parses_flags() {
+        let parsed = Cli::try_parse_from([
+            "causal-atlas",
+            "master-regulators",
+            "--json-out",
+            "mr.json",
+            "--csv-out",
+            "mr.csv",
+            "--fc-cutoff",
+            "1.25",
+        ])
+        .expect("master-regulators CLI parses");
+        match parsed.command {
+            Some(Commands::MasterRegulators {
+                json_out,
+                csv_out,
+                fc_cutoff,
+                ..
+            }) => {
+                assert_eq!(json_out, PathBuf::from("mr.json"));
+                assert_eq!(csv_out, Some(PathBuf::from("mr.csv")));
+                assert!((fc_cutoff - 1.25).abs() < 1e-9);
             }
             other => panic!("Unexpected parsed command: {other:?}"),
         }

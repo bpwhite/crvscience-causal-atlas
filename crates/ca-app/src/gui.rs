@@ -23,11 +23,11 @@ use crate::theme::{
 };
 use ca_core::{
     build_cellgemma_prompt, build_mechanistic_network, builtin_cohorts, compute_pathway_crosstalk,
-    compute_pathway_world_layout_cached, compute_regulator_rank_diff, compute_tiered_causal_layout,
-    derive_baseline_genes_from_dataset, format_pathway_crosstalk_csv,
-    format_pathway_crosstalk_json, format_perturbation_synergy_csv,
-    format_perturbation_synergy_json, format_regulator_rank_diff_csv,
-    format_regulator_rank_diff_json, parse_expression_table, prediction_to_expression_dataset,
+    compute_pathway_world_layout_cached, compute_regulator_cascade_audit,
+    compute_regulator_rank_diff, compute_tiered_causal_layout, derive_baseline_genes_from_dataset,
+    format_pathway_crosstalk_csv, format_pathway_crosstalk_json, format_perturbation_synergy_csv,
+    format_perturbation_synergy_json, format_regulator_cascade_csv, format_regulator_cascade_json,
+    format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table, prediction_to_expression_dataset,
     recompute_and_cache_pathway_layout, run_comparison_analysis, run_core_analysis,
     screen_pathway_clamps_in_kg, screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph,
     select_stratified_mechanistic_targets, simulate_map_in_kg, CellGemmaPerturbationSpec,
@@ -327,6 +327,8 @@ enum GuiAction {
     ExportPerturbationSynergyCsvDialog,
     ExportPathwayCrosstalkJsonDialog,
     ExportPathwayCrosstalkCsvDialog,
+    ExportMasterRegulatorCascadeJsonDialog,
+    ExportMasterRegulatorCascadeCsvDialog,
     ImportCellGemmaDialog,
     RunCellGemmaPredict,
     LoadCellGemmaAsCohort(String),
@@ -356,6 +358,8 @@ enum CaPaletteAction {
     ExportPerturbationSynergyCsv,
     ExportPathwayCrosstalkJson,
     ExportPathwayCrosstalkCsv,
+    ExportMasterRegulatorCascadeJson,
+    ExportMasterRegulatorCascadeCsv,
     TabCellGemmaStudio,
     ImportCellGemmaFile,
     ToggleAbout,
@@ -516,6 +520,20 @@ const CA_PALETTE_COMMANDS: &[CaPaletteCommand] = &[
         hotkey: "",
         keywords: "export pathway crosstalk jaccard overlap hub genes csv",
         action: CaPaletteAction::ExportPathwayCrosstalkCsv,
+    },
+    CaPaletteCommand {
+        label: "Export Master-Regulator Cascade & DEG Set-Cover Audit (JSON)",
+        category: "Export",
+        hotkey: "",
+        keywords: "export master regulator cascade hierarchy set cover deg json",
+        action: CaPaletteAction::ExportMasterRegulatorCascadeJson,
+    },
+    CaPaletteCommand {
+        label: "Export Master-Regulator Cascade & DEG Set-Cover Audit (CSV)",
+        category: "Export",
+        hotkey: "",
+        keywords: "export master regulator cascade hierarchy set cover deg csv",
+        action: CaPaletteAction::ExportMasterRegulatorCascadeCsv,
     },
     CaPaletteCommand {
         label: "CellGemma: Open Perturbation Studio",
@@ -1588,6 +1606,68 @@ impl CausalAtlasApp {
                     sanitize_filename_stem(&ct.dataset_name)
                 );
                 self.save_csv_dialog(&default_name, &csv_text, "Pathway Crosstalk");
+            }
+            GuiAction::ExportMasterRegulatorCascadeJsonDialog => {
+                let ds = &self.cohorts[self.active_cohort_idx];
+                let active = ds.filter_active(
+                    self.config.abs_log2fc_cutoff,
+                    self.config.fdr_cutoff,
+                    &self.kg,
+                );
+                let audit = compute_regulator_cascade_audit(
+                    &ds.name,
+                    &active,
+                    &self.reports[self.active_cohort_idx].upstream_regulators,
+                    &self.kg,
+                );
+                let default_name = format!(
+                    "{}_master_regulators_cascade.json",
+                    sanitize_filename_stem(&audit.dataset_name)
+                );
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON Master-Regulator Cascade", &["json"])
+                    .set_file_name(&default_name)
+                    .save_file()
+                {
+                    match format_regulator_cascade_json(&audit)
+                        .map_err(|e| e.to_string())
+                        .and_then(|txt| std::fs::write(&path, txt).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => {
+                            self.status_banner = format!(
+                                "Exported Master-Regulator Cascade JSON ({} sig regulators, {} master drivers, {:.1}% DEG cover) to {}",
+                                audit.significant_regulator_count,
+                                audit.master_driver_count,
+                                audit.total_coverable_pct,
+                                path.display()
+                            );
+                        }
+                        Err(e) => {
+                            self.status_banner =
+                                format!("Master-Regulator Cascade JSON export error: {e}")
+                        }
+                    }
+                }
+            }
+            GuiAction::ExportMasterRegulatorCascadeCsvDialog => {
+                let ds = &self.cohorts[self.active_cohort_idx];
+                let active = ds.filter_active(
+                    self.config.abs_log2fc_cutoff,
+                    self.config.fdr_cutoff,
+                    &self.kg,
+                );
+                let audit = compute_regulator_cascade_audit(
+                    &ds.name,
+                    &active,
+                    &self.reports[self.active_cohort_idx].upstream_regulators,
+                    &self.kg,
+                );
+                let csv_text = format_regulator_cascade_csv(&audit);
+                let default_name = format!(
+                    "{}_master_regulators_cascade.csv",
+                    sanitize_filename_stem(&audit.dataset_name)
+                );
+                self.save_csv_dialog(&default_name, &csv_text, "Master-Regulator Cascade");
             }
             GuiAction::SaveSnapshotDialog => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -6792,6 +6872,12 @@ impl CausalAtlasApp {
             }
             CaPaletteAction::ExportPathwayCrosstalkCsv => {
                 actions.push(GuiAction::ExportPathwayCrosstalkCsvDialog);
+            }
+            CaPaletteAction::ExportMasterRegulatorCascadeJson => {
+                actions.push(GuiAction::ExportMasterRegulatorCascadeJsonDialog);
+            }
+            CaPaletteAction::ExportMasterRegulatorCascadeCsv => {
+                actions.push(GuiAction::ExportMasterRegulatorCascadeCsvDialog);
             }
             CaPaletteAction::TabCellGemmaStudio => {
                 self.active_tab = WorkbenchTab::PhenotypeDrugMatch;

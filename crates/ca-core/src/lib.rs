@@ -86,9 +86,11 @@ pub use perturb::{
     PerturbationSynergyReport, RegulatorRankDiffEntry,
 };
 pub use ura::{
-    build_mechanistic_network, format_z_2dp, round_z_2dp, run_upstream_regulators,
-    select_stratified_mechanistic_targets, MechanisticEdge, MechanisticNetwork, PredictedState,
-    UpstreamRegulatorHit,
+    build_mechanistic_network, compute_regulator_cascade_audit, format_regulator_cascade_csv,
+    format_regulator_cascade_json, format_z_2dp, round_z_2dp, run_upstream_regulators,
+    select_stratified_mechanistic_targets, MechanisticEdge, MechanisticNetwork,
+    MinimalRegulatorCoverStep, PredictedState, RegulatorCascadeAuditReport, RegulatorCascadeNode,
+    RegulatorCascadeRole, UpstreamRegulatorHit,
 };
 
 /// Tunable thresholds and algorithmic parameters for a full Core Analysis run.
