@@ -383,3 +383,431 @@ pub fn run_regulator_effects(
 
     results
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediatorGeneScore {
+    pub rank: usize,
+    pub gene_symbol: String,
+    pub log2_fc: f64,
+    pub fdr: f64,
+    pub upstream_regulator_count: usize,
+    pub downstream_phenotype_count: usize,
+    pub coherent_triads: usize,
+    pub incoherent_triads: usize,
+    pub coherence_ratio: f64,
+    pub mediation_centrality_score: f64,
+    pub upstream_regulators: Vec<String>,
+    pub downstream_phenotypes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhenotypeDriverSummary {
+    pub term_id: String,
+    pub term_name: String,
+    pub category: String,
+    pub activation_z: f64,
+    pub fdr: f64,
+    pub coherent_triad_count: usize,
+    pub incoherent_triad_count: usize,
+    pub coherence_ratio: f64,
+    pub unique_regulators: usize,
+    pub unique_mediators: usize,
+    pub top_regulator: Option<String>,
+    pub top_mediator: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhenotypeMediationReport {
+    pub schema_version: String,
+    pub dataset_name: String,
+    pub significant_regulators_evaluated: usize,
+    pub significant_phenotypes_evaluated: usize,
+    pub total_mediation_triads: usize,
+    pub coherent_mediation_triads: usize,
+    pub overall_coherence_pct: f64,
+    pub bottleneck_mediators: Vec<MediatorGeneScore>,
+    pub phenotype_drivers: Vec<PhenotypeDriverSummary>,
+}
+
+/// Computes a 3-tier Upstream Regulator -> Bottleneck DEG Mediator -> Downstream Phenotype
+/// causal mediation audit with exact 2-hop sign-coherence algebra.
+///
+/// A triad `(R, G, P)` is sign-coherent when:
+/// - `R` is a significant directional regulator (`|Z_R| >= 1.5`, `p <= 0.05`) with a signed
+///   consistent regulatory edge `R -> G` (`sign(Z_R) * sign(R->G) == sign(log2FC_G)`), and
+/// - `P` is a significant directional downstream effect (`|Z_P| >= 1.5`, `p <= 0.05`) with a
+///   signed process edge `G -> P` whose causal product satisfies
+///   `sign(Z_R) * sign(R->G) * sign(G->P) == sign(Z_P)` (equivalently `sign(log2FC_G) * sign(G->P) == sign(Z_P)`).
+pub fn compute_phenotype_mediation_audit(
+    dataset_name: &str,
+    ura_hits: &[UpstreamRegulatorHit],
+    dea_hits: &[DownstreamEffectHit],
+    active: &ActiveDataset,
+    kg: &KnowledgeGraph,
+) -> PhenotypeMediationReport {
+    let sig_ura: Vec<&UpstreamRegulatorHit> = ura_hits
+        .iter()
+        .filter(|u| u.activation_z.is_finite() && u.activation_z.abs() >= 1.5 && u.p_value <= 0.05)
+        .collect();
+
+    let sig_dea: Vec<&DownstreamEffectHit> = dea_hits
+        .iter()
+        .filter(|d| d.activation_z.is_finite() && d.activation_z.abs() >= 1.5 && d.p_value <= 0.05)
+        .collect();
+
+    // Map each downstream process term_id -> (gene_symbol -> EdgeSign) from kg.in_edges_p.
+    let mut pheno_gene_signs: BTreeMap<&str, BTreeMap<&str, EdgeSign>> = BTreeMap::new();
+    for d in &sig_dea {
+        if let Some(edge_indices) = kg.in_edges_p.get(&d.term_id) {
+            let entry = pheno_gene_signs.entry(d.term_id.as_str()).or_default();
+            for &eidx in edge_indices {
+                if let Some(e) = kg.edges.get(eidx) {
+                    entry.entry(e.source.as_str()).or_insert(e.sign);
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct GeneAccum {
+        regulators: BTreeSet<String>,
+        phenotypes: BTreeSet<String>,
+        coherent: usize,
+        incoherent: usize,
+    }
+
+    #[derive(Default)]
+    struct PhenoAccum {
+        regulators: BTreeMap<String, usize>,
+        mediators: BTreeMap<String, usize>,
+        coherent: usize,
+        incoherent: usize,
+    }
+
+    let mut gene_acc: BTreeMap<String, GeneAccum> = BTreeMap::new();
+    let mut pheno_acc: BTreeMap<String, PhenoAccum> = BTreeMap::new();
+    let mut total_triads = 0usize;
+    let mut coherent_triads = 0usize;
+
+    for u in &sig_ura {
+        let z_r_sign: i8 = if u.activation_z >= 0.0 { 1 } else { -1 };
+        for ev in &u.target_evidences {
+            if ev.edge_sign == EdgeSign::Ambiguous || !ev.consistent {
+                continue;
+            }
+            if !active.degs.contains_key(&ev.target_gene) {
+                continue;
+            }
+            let r_to_g = ev.edge_sign.as_i8();
+            for d in &sig_dea {
+                let g_to_p_sign = pheno_gene_signs
+                    .get(d.term_id.as_str())
+                    .and_then(|m| m.get(ev.target_gene.as_str()))
+                    .copied()
+                    .unwrap_or(EdgeSign::Ambiguous);
+                if g_to_p_sign == EdgeSign::Ambiguous {
+                    continue;
+                }
+                let z_p_sign: i8 = if d.activation_z >= 0.0 { 1 } else { -1 };
+                let path_sign = i32::from(z_r_sign) * i32::from(r_to_g) * i32::from(g_to_p_sign.as_i8());
+                let is_coherent = path_sign == i32::from(z_p_sign);
+
+                total_triads += 1;
+                let ga = gene_acc.entry(ev.target_gene.clone()).or_default();
+                let pa = pheno_acc.entry(d.term_id.clone()).or_default();
+                if is_coherent {
+                    coherent_triads += 1;
+                    ga.coherent += 1;
+                    ga.regulators.insert(u.regulator_id.clone());
+                    ga.phenotypes.insert(d.term_name.clone());
+                    pa.coherent += 1;
+                    *pa.regulators.entry(u.regulator_id.clone()).or_insert(0) += 1;
+                    *pa.mediators.entry(ev.target_gene.clone()).or_insert(0) += 1;
+                } else {
+                    ga.incoherent += 1;
+                    pa.incoherent += 1;
+                }
+            }
+        }
+    }
+
+    let mut bottleneck_mediators: Vec<MediatorGeneScore> = gene_acc
+        .into_iter()
+        .filter_map(|(gene, acc)| {
+            let total_g = acc.coherent + acc.incoherent;
+            if total_g == 0 {
+                return None;
+            }
+            let meas = active.degs.get(&gene)?;
+            let coherence_ratio = (acc.coherent as f64) / (total_g as f64);
+            let abs_fc = if meas.log2_fc.is_finite() {
+                meas.log2_fc.abs()
+            } else {
+                0.0
+            };
+            let score = (acc.coherent as f64) * abs_fc;
+            Some(MediatorGeneScore {
+                rank: 0,
+                gene_symbol: gene,
+                log2_fc: if meas.log2_fc.is_finite() {
+                    meas.log2_fc
+                } else {
+                    0.0
+                },
+                fdr: if meas.fdr.is_finite() {
+                    meas.fdr
+                } else {
+                    1.0
+                },
+                upstream_regulator_count: acc.regulators.len(),
+                downstream_phenotype_count: acc.phenotypes.len(),
+                coherent_triads: acc.coherent,
+                incoherent_triads: acc.incoherent,
+                coherence_ratio,
+                mediation_centrality_score: score,
+                upstream_regulators: acc.regulators.into_iter().collect(),
+                downstream_phenotypes: acc.phenotypes.into_iter().collect(),
+            })
+        })
+        .collect();
+
+    bottleneck_mediators.sort_by(|a, b| {
+        b.mediation_centrality_score
+            .partial_cmp(&a.mediation_centrality_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.coherent_triads.cmp(&a.coherent_triads))
+            .then_with(|| a.gene_symbol.cmp(&b.gene_symbol))
+    });
+    for (idx, item) in bottleneck_mediators.iter_mut().enumerate() {
+        item.rank = idx + 1;
+    }
+
+    let mut phenotype_drivers: Vec<PhenotypeDriverSummary> = sig_dea
+        .iter()
+        .filter_map(|d| {
+            let acc = pheno_acc.get(&d.term_id)?;
+            let total_p = acc.coherent + acc.incoherent;
+            if total_p == 0 {
+                return None;
+            }
+            let top_regulator = acc
+                .regulators
+                .iter()
+                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(k, _)| k.clone());
+            let top_mediator = acc
+                .mediators
+                .iter()
+                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(k, _)| k.clone());
+            Some(PhenotypeDriverSummary {
+                term_id: d.term_id.clone(),
+                term_name: d.term_name.clone(),
+                category: d.category.clone(),
+                activation_z: d.activation_z,
+                fdr: d.fdr,
+                coherent_triad_count: acc.coherent,
+                incoherent_triad_count: acc.incoherent,
+                coherence_ratio: (acc.coherent as f64) / (total_p as f64),
+                unique_regulators: acc.regulators.len(),
+                unique_mediators: acc.mediators.len(),
+                top_regulator,
+                top_mediator,
+            })
+        })
+        .collect();
+
+    phenotype_drivers.sort_by(|a, b| {
+        b.coherent_triad_count
+            .cmp(&a.coherent_triad_count)
+            .then_with(|| {
+                b.activation_z
+                    .abs()
+                    .partial_cmp(&a.activation_z.abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.term_id.cmp(&b.term_id))
+    });
+
+    let overall_coherence_pct = if total_triads > 0 {
+        100.0 * (coherent_triads as f64) / (total_triads as f64)
+    } else {
+        0.0
+    };
+
+    PhenotypeMediationReport {
+        schema_version: "1.0.0".to_string(),
+        dataset_name: dataset_name.to_string(),
+        significant_regulators_evaluated: sig_ura.len(),
+        significant_phenotypes_evaluated: sig_dea.len(),
+        total_mediation_triads: total_triads,
+        coherent_mediation_triads: coherent_triads,
+        overall_coherence_pct,
+        bottleneck_mediators,
+        phenotype_drivers,
+    }
+}
+
+fn json_escape_dea(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn format_phenotype_mediation_json(report: &PhenotypeMediationReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("{\n");
+    let _ = writeln!(out, "  \"schema_version\": \"{}\",", json_escape_dea(&report.schema_version));
+    let _ = writeln!(out, "  \"dataset_name\": \"{}\",", json_escape_dea(&report.dataset_name));
+    let _ = writeln!(out, "  \"significant_regulators_evaluated\": {},", report.significant_regulators_evaluated);
+    let _ = writeln!(out, "  \"significant_phenotypes_evaluated\": {},", report.significant_phenotypes_evaluated);
+    let _ = writeln!(out, "  \"total_mediation_triads\": {},", report.total_mediation_triads);
+    let _ = writeln!(out, "  \"coherent_mediation_triads\": {},", report.coherent_mediation_triads);
+    let _ = writeln!(out, "  \"overall_coherence_pct\": {:.4},", report.overall_coherence_pct);
+    let _ = writeln!(out, "  \"bottleneck_mediators\": [");
+    for (idx, m) in report.bottleneck_mediators.iter().enumerate() {
+        let comma = if idx + 1 < report.bottleneck_mediators.len() { "," } else { "" };
+        let regs: Vec<String> = m.upstream_regulators.iter().map(|r| format!("\"{}\"", json_escape_dea(r))).collect();
+        let phenos: Vec<String> = m.downstream_phenotypes.iter().map(|p| format!("\"{}\"", json_escape_dea(p))).collect();
+        let _ = writeln!(
+            out,
+            "    {{\"rank\": {}, \"gene_symbol\": \"{}\", \"log2_fc\": {:.4}, \"fdr\": {:.6e}, \"upstream_regulator_count\": {}, \"downstream_phenotype_count\": {}, \"coherent_triads\": {}, \"incoherent_triads\": {}, \"coherence_ratio\": {:.4}, \"mediation_centrality_score\": {:.4}, \"upstream_regulators\": [{}], \"downstream_phenotypes\": [{}]}}{}",
+            m.rank,
+            json_escape_dea(&m.gene_symbol),
+            m.log2_fc,
+            m.fdr,
+            m.upstream_regulator_count,
+            m.downstream_phenotype_count,
+            m.coherent_triads,
+            m.incoherent_triads,
+            m.coherence_ratio,
+            m.mediation_centrality_score,
+            regs.join(", "),
+            phenos.join(", "),
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ],");
+    let _ = writeln!(out, "  \"phenotype_drivers\": [");
+    for (idx, p) in report.phenotype_drivers.iter().enumerate() {
+        let comma = if idx + 1 < report.phenotype_drivers.len() { "," } else { "" };
+        let top_r = p.top_regulator.as_deref().map(|s| format!("\"{}\"", json_escape_dea(s))).unwrap_or_else(|| "null".to_string());
+        let top_m = p.top_mediator.as_deref().map(|s| format!("\"{}\"", json_escape_dea(s))).unwrap_or_else(|| "null".to_string());
+        let _ = writeln!(
+            out,
+            "    {{\"term_id\": \"{}\", \"term_name\": \"{}\", \"category\": \"{}\", \"activation_z\": {:.4}, \"fdr\": {:.6e}, \"coherent_triad_count\": {}, \"incoherent_triad_count\": {}, \"coherence_ratio\": {:.4}, \"unique_regulators\": {}, \"unique_mediators\": {}, \"top_regulator\": {}, \"top_mediator\": {}}}{}",
+            json_escape_dea(&p.term_id),
+            json_escape_dea(&p.term_name),
+            json_escape_dea(&p.category),
+            p.activation_z,
+            p.fdr,
+            p.coherent_triad_count,
+            p.incoherent_triad_count,
+            p.coherence_ratio,
+            p.unique_regulators,
+            p.unique_mediators,
+            top_r,
+            top_m,
+            comma
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    out.push_str("}\n");
+    out
+}
+
+fn csv_escape_field(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+pub fn format_phenotype_mediation_csv(report: &PhenotypeMediationReport) -> String {
+    let mut out = String::from(
+        "rank,gene_symbol,log2_fc,fdr,upstream_regulator_count,downstream_phenotype_count,coherent_triads,incoherent_triads,coherence_ratio,mediation_centrality_score,upstream_regulators,downstream_phenotypes\n",
+    );
+    for m in &report.bottleneck_mediators {
+        out.push_str(&format!(
+            "{},{},{:.4},{:.4e},{},{},{},{},{:.4},{:.4},{},{}\n",
+            m.rank,
+            csv_escape_field(&m.gene_symbol),
+            m.log2_fc,
+            m.fdr,
+            m.upstream_regulator_count,
+            m.downstream_phenotype_count,
+            m.coherent_triads,
+            m.incoherent_triads,
+            m.coherence_ratio,
+            m.mediation_centrality_score,
+            csv_escape_field(&m.upstream_regulators.join("; ")),
+            csv_escape_field(&m.downstream_phenotypes.join("; ")),
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dataset::builtin_cohorts;
+    use crate::seed_kb::build_seed_knowledge_graph;
+    use crate::ura::run_upstream_regulators;
+    use crate::CoreAnalysisConfig;
+
+    #[test]
+    fn phenotype_mediation_audit_recovers_coherent_inflammatory_bottlenecks() {
+        let kg = build_seed_knowledge_graph();
+        let cohorts = builtin_cohorts();
+        let ds = &cohorts[0];
+        let cfg = CoreAnalysisConfig::default();
+        let active = ds.filter_active(cfg.abs_log2fc_cutoff, cfg.fdr_cutoff, &kg);
+        let ura = run_upstream_regulators(&active, &kg, &cfg);
+        let dea = run_downstream_effects(&active, &kg);
+
+        let audit = compute_phenotype_mediation_audit(&ds.name, &ura, &dea, &active, &kg);
+        assert!(audit.significant_regulators_evaluated >= 3);
+        assert!(audit.significant_phenotypes_evaluated >= 1);
+        assert!(audit.total_mediation_triads >= 1);
+        assert!(audit.coherent_mediation_triads <= audit.total_mediation_triads);
+        assert!(audit.overall_coherence_pct >= 0.0 && audit.overall_coherence_pct <= 100.0);
+        assert!(!audit.bottleneck_mediators.is_empty());
+        assert_eq!(audit.bottleneck_mediators[0].rank, 1);
+
+        // Verify descending mediation_centrality_score order
+        for w in audit.bottleneck_mediators.windows(2) {
+            assert!(w[0].mediation_centrality_score >= w[1].mediation_centrality_score - 1e-12);
+        }
+
+        let json = format_phenotype_mediation_json(&audit);
+        assert!(json.contains("\"bottleneck_mediators\""));
+        let csv = format_phenotype_mediation_csv(&audit);
+        assert!(csv.starts_with("rank,gene_symbol,log2_fc,fdr,"));
+        assert!(csv.lines().count() >= 2);
+    }
+
+    #[test]
+    fn phenotype_mediation_audit_handles_empty_hits_cleanly() {
+        let kg = build_seed_knowledge_graph();
+        let cohorts = builtin_cohorts();
+        let ds = &cohorts[0];
+        let active = ds.filter_active(1.0, 0.05, &kg);
+        let audit = compute_phenotype_mediation_audit("empty", &[], &[], &active, &kg);
+        assert_eq!(audit.total_mediation_triads, 0);
+        assert_eq!(audit.coherent_mediation_triads, 0);
+        assert_eq!(audit.overall_coherence_pct, 0.0);
+        assert!(audit.bottleneck_mediators.is_empty());
+        assert!(audit.phenotype_drivers.is_empty());
+    }
+}

@@ -23,18 +23,21 @@ use crate::theme::{
 };
 use ca_core::{
     build_cellgemma_prompt, build_mechanistic_network, builtin_cohorts, compute_pathway_crosstalk,
-    compute_pathway_world_layout_cached, compute_regulator_cascade_audit,
-    compute_regulator_rank_diff, compute_tiered_causal_layout, derive_baseline_genes_from_dataset,
-    format_pathway_crosstalk_csv, format_pathway_crosstalk_json, format_perturbation_synergy_csv,
-    format_perturbation_synergy_json, format_regulator_cascade_csv, format_regulator_cascade_json,
-    format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table, prediction_to_expression_dataset,
-    recompute_and_cache_pathway_layout, run_comparison_analysis, run_core_analysis,
-    screen_pathway_clamps_in_kg, screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph,
-    select_stratified_mechanistic_targets, simulate_map_in_kg, CellGemmaPerturbationSpec,
-    CellGemmaPrediction, CellGemmaPromptInput, ComparisonMetric, CoreAnalysisConfig,
-    CoreAnalysisReport, EdgeSign, EntityKind, ExpressionDataset, KnowledgeGraph,
-    PathwayRescueScreenReport, PerturbationKind, PerturbationSynergyReport, PredictedState,
-    SubcellularLocation, TieredNodeSpec, DEFAULT_CELLGEMMA_MODEL_ID, MIN_NODE_DX, MIN_NODE_DY,
+    compute_pathway_world_layout_cached, compute_phenotype_mediation_audit,
+    compute_regulator_cascade_audit, compute_regulator_rank_diff, compute_tiered_causal_layout,
+    derive_baseline_genes_from_dataset, format_pathway_crosstalk_csv,
+    format_pathway_crosstalk_json, format_perturbation_synergy_csv,
+    format_perturbation_synergy_json, format_phenotype_mediation_csv,
+    format_phenotype_mediation_json, format_regulator_cascade_csv, format_regulator_cascade_json,
+    format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table,
+    prediction_to_expression_dataset, recompute_and_cache_pathway_layout, run_comparison_analysis,
+    run_core_analysis, screen_pathway_clamps_in_kg, screen_perturbation_synergy,
+    seed_kb::build_seed_knowledge_graph, select_stratified_mechanistic_targets, simulate_map_in_kg,
+    CellGemmaPerturbationSpec, CellGemmaPrediction, CellGemmaPromptInput, ComparisonMetric,
+    CoreAnalysisConfig, CoreAnalysisReport, EdgeSign, EntityKind, ExpressionDataset,
+    KnowledgeGraph, PathwayRescueScreenReport, PerturbationKind, PerturbationSynergyReport,
+    PredictedState, SubcellularLocation, TieredNodeSpec, DEFAULT_CELLGEMMA_MODEL_ID, MIN_NODE_DX,
+    MIN_NODE_DY,
 };
 use ca_streams::{
     client::{fetch_remote_stream_conditional, import_local_stream_file},
@@ -329,6 +332,8 @@ enum GuiAction {
     ExportPathwayCrosstalkCsvDialog,
     ExportMasterRegulatorCascadeJsonDialog,
     ExportMasterRegulatorCascadeCsvDialog,
+    ExportPhenotypeMediationJsonDialog,
+    ExportPhenotypeMediationCsvDialog,
     ImportCellGemmaDialog,
     RunCellGemmaPredict,
     LoadCellGemmaAsCohort(String),
@@ -360,6 +365,8 @@ enum CaPaletteAction {
     ExportPathwayCrosstalkCsv,
     ExportMasterRegulatorCascadeJson,
     ExportMasterRegulatorCascadeCsv,
+    ExportPhenotypeMediationJson,
+    ExportPhenotypeMediationCsv,
     TabCellGemmaStudio,
     ImportCellGemmaFile,
     ToggleAbout,
@@ -534,6 +541,20 @@ const CA_PALETTE_COMMANDS: &[CaPaletteCommand] = &[
         hotkey: "",
         keywords: "export master regulator cascade hierarchy set cover deg csv",
         action: CaPaletteAction::ExportMasterRegulatorCascadeCsv,
+    },
+    CaPaletteCommand {
+        label: "Export Phenotype Mediation & Bottleneck Target Audit (JSON)",
+        category: "Export",
+        hotkey: "",
+        keywords: "export phenotype mediation bottleneck target triads coherence json",
+        action: CaPaletteAction::ExportPhenotypeMediationJson,
+    },
+    CaPaletteCommand {
+        label: "Export Phenotype Mediation & Bottleneck Target Audit (CSV)",
+        category: "Export",
+        hotkey: "",
+        keywords: "export phenotype mediation bottleneck target triads coherence csv",
+        action: CaPaletteAction::ExportPhenotypeMediationCsv,
     },
     CaPaletteCommand {
         label: "CellGemma: Open Perturbation Studio",
@@ -1668,6 +1689,72 @@ impl CausalAtlasApp {
                     sanitize_filename_stem(&audit.dataset_name)
                 );
                 self.save_csv_dialog(&default_name, &csv_text, "Master-Regulator Cascade");
+            }
+            GuiAction::ExportPhenotypeMediationJsonDialog => {
+                let ds = &self.cohorts[self.active_cohort_idx];
+                let active = ds.filter_active(
+                    self.config.abs_log2fc_cutoff,
+                    self.config.fdr_cutoff,
+                    &self.kg,
+                );
+                let report = &self.reports[self.active_cohort_idx];
+                let audit = compute_phenotype_mediation_audit(
+                    &ds.name,
+                    &report.upstream_regulators,
+                    &report.downstream_effects,
+                    &active,
+                    &self.kg,
+                );
+                let default_name = format!(
+                    "{}_phenotype_mediation_audit.json",
+                    sanitize_filename_stem(&audit.dataset_name)
+                );
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON Phenotype Mediation Audit", &["json"])
+                    .set_file_name(&default_name)
+                    .save_file()
+                {
+                    match std::fs::write(&path, format_phenotype_mediation_json(&audit))
+                        .map_err(|e| e.to_string())
+                    {
+                        Ok(()) => {
+                            self.status_banner = format!(
+                                "Exported Phenotype Mediation JSON ({}/{} coherent triads [{:.1}%], {} mediators) to {}",
+                                audit.coherent_mediation_triads,
+                                audit.total_mediation_triads,
+                                audit.overall_coherence_pct,
+                                audit.bottleneck_mediators.len(),
+                                path.display()
+                            );
+                        }
+                        Err(e) => {
+                            self.status_banner =
+                                format!("Phenotype Mediation JSON export error: {e}")
+                        }
+                    }
+                }
+            }
+            GuiAction::ExportPhenotypeMediationCsvDialog => {
+                let ds = &self.cohorts[self.active_cohort_idx];
+                let active = ds.filter_active(
+                    self.config.abs_log2fc_cutoff,
+                    self.config.fdr_cutoff,
+                    &self.kg,
+                );
+                let report = &self.reports[self.active_cohort_idx];
+                let audit = compute_phenotype_mediation_audit(
+                    &ds.name,
+                    &report.upstream_regulators,
+                    &report.downstream_effects,
+                    &active,
+                    &self.kg,
+                );
+                let csv_text = format_phenotype_mediation_csv(&audit);
+                let default_name = format!(
+                    "{}_phenotype_mediation_audit.csv",
+                    sanitize_filename_stem(&audit.dataset_name)
+                );
+                self.save_csv_dialog(&default_name, &csv_text, "Phenotype Mediation Audit");
             }
             GuiAction::SaveSnapshotDialog => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -6878,6 +6965,12 @@ impl CausalAtlasApp {
             }
             CaPaletteAction::ExportMasterRegulatorCascadeCsv => {
                 actions.push(GuiAction::ExportMasterRegulatorCascadeCsvDialog);
+            }
+            CaPaletteAction::ExportPhenotypeMediationJson => {
+                actions.push(GuiAction::ExportPhenotypeMediationJsonDialog);
+            }
+            CaPaletteAction::ExportPhenotypeMediationCsv => {
+                actions.push(GuiAction::ExportPhenotypeMediationCsvDialog);
             }
             CaPaletteAction::TabCellGemmaStudio => {
                 self.active_tab = WorkbenchTab::PhenotypeDrugMatch;

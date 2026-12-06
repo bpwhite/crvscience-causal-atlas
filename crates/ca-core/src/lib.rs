@@ -65,7 +65,9 @@ pub use dataset::{
     GeneMeasurement,
 };
 pub use dea::{
-    compute_treemap, run_downstream_effects, run_regulator_effects, DownstreamEffectHit,
+    compute_phenotype_mediation_audit, compute_treemap, format_phenotype_mediation_csv,
+    format_phenotype_mediation_json, run_downstream_effects, run_regulator_effects,
+    DownstreamEffectHit, MediatorGeneScore, PhenotypeDriverSummary, PhenotypeMediationReport,
     RegulatorEffectHit, TreeMapRect,
 };
 pub use graph::{

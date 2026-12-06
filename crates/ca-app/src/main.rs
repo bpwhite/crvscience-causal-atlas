@@ -24,11 +24,12 @@ mod tui;
 
 use ca_core::{
     build_cellgemma_prompt, builtin_cohorts, compute_pathway_crosstalk,
-    compute_regulator_cascade_audit, compute_regulator_rank_diff,
-    derive_baseline_genes_from_dataset, format_pathway_crosstalk_csv,
+    compute_phenotype_mediation_audit, compute_regulator_cascade_audit,
+    compute_regulator_rank_diff, derive_baseline_genes_from_dataset, format_pathway_crosstalk_csv,
     format_pathway_crosstalk_json, format_pathway_rescue_csv, format_pathway_rescue_json,
-    format_regulator_cascade_csv, format_regulator_cascade_json,
     format_perturbation_synergy_csv, format_perturbation_synergy_json,
+    format_phenotype_mediation_csv, format_phenotype_mediation_json,
+    format_regulator_cascade_csv, format_regulator_cascade_json,
     format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table,
     prediction_to_expression_dataset, run_core_analysis, screen_pathway_clamps_in_kg,
     screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph, simulate_map,
@@ -216,6 +217,25 @@ enum Commands {
         #[arg(long, default_value = "master_regulators_cascade.json")]
         json_out: PathBuf,
         /// Optional output CSV path for ranked regulator cascade hierarchy
+        #[arg(long)]
+        csv_out: Option<PathBuf>,
+        /// Minimum |log2FC| cutoff
+        #[arg(long, default_value_t = 1.0)]
+        fc_cutoff: f64,
+        /// Maximum BH-FDR cutoff
+        #[arg(long, default_value_t = 0.05)]
+        fdr_cutoff: f64,
+    },
+
+    /// Audit 3-tier Regulator -> Bottleneck DEG Mediator -> Downstream Phenotype causal triads
+    MediationAudit {
+        /// Optional path to differential expression CSV/TSV (defaults to built-in cohort 0)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Output JSON path for phenotype mediation & bottleneck mediator audit
+        #[arg(long, default_value = "phenotype_mediation_audit.json")]
+        json_out: PathBuf,
+        /// Optional output CSV path for ranked bottleneck mediator genes
         #[arg(long)]
         csv_out: Option<PathBuf>,
         /// Minimum |log2FC| cutoff
@@ -1158,6 +1178,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Saved Master-Regulator Cascade CSV -> {}", csv_path.display());
             }
         }
+        Commands::MediationAudit {
+            input,
+            json_out,
+            csv_out,
+            fc_cutoff,
+            fdr_cutoff,
+        } => {
+            let mut store = open_seeded_db(&db_path)?;
+            let graph = store.load_knowledge_graph()?;
+            let (dataset, cfg, report) =
+                load_dataset_and_report(&mut store, &graph, input, fc_cutoff, fdr_cutoff)?;
+            let active = dataset.filter_active(cfg.abs_log2fc_cutoff, cfg.fdr_cutoff, &graph);
+            let audit = compute_phenotype_mediation_audit(
+                &dataset.name,
+                &report.upstream_regulators,
+                &report.downstream_effects,
+                &active,
+                &graph,
+            );
+            let json_txt = format_phenotype_mediation_json(&audit);
+            std::fs::write(&json_out, json_txt)?;
+            println!(
+                "Saved Phenotype Mediation Audit ({} | {}/{} coherent triads [{:.1}%] | {} bottleneck mediators) -> {}",
+                audit.dataset_name,
+                audit.coherent_mediation_triads,
+                audit.total_mediation_triads,
+                audit.overall_coherence_pct,
+                audit.bottleneck_mediators.len(),
+                json_out.display()
+            );
+            if let Some(csv_path) = csv_out {
+                std::fs::write(&csv_path, format_phenotype_mediation_csv(&audit))?;
+                println!("Saved Phenotype Mediation CSV -> {}", csv_path.display());
+            }
+        }
         Commands::Cellgemma { action } => {
             let mut store = open_seeded_db(&db_path)?;
             match action {
@@ -1580,6 +1635,34 @@ mod tests {
                 assert_eq!(json_out, PathBuf::from("mr.json"));
                 assert_eq!(csv_out, Some(PathBuf::from("mr.csv")));
                 assert!((fc_cutoff - 1.25).abs() < 1e-9);
+            }
+            other => panic!("Unexpected parsed command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_mediation_audit_subcommand_parses_flags() {
+        let parsed = Cli::try_parse_from([
+            "causal-atlas",
+            "mediation-audit",
+            "--json-out",
+            "med.json",
+            "--csv-out",
+            "med.csv",
+            "--fc-cutoff",
+            "1.5",
+        ])
+        .expect("mediation-audit CLI parses");
+        match parsed.command {
+            Some(Commands::MediationAudit {
+                json_out,
+                csv_out,
+                fc_cutoff,
+                ..
+            }) => {
+                assert_eq!(json_out, PathBuf::from("med.json"));
+                assert_eq!(csv_out, Some(PathBuf::from("med.csv")));
+                assert!((fc_cutoff - 1.5).abs() < 1e-9);
             }
             other => panic!("Unexpected parsed command: {other:?}"),
         }
