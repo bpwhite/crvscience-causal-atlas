@@ -22,22 +22,23 @@ use crate::theme::{
     lerp_color, EdgeObstacle, ScientificPalette, WorkbenchPaletteMode,
 };
 use ca_core::{
-    build_cellgemma_prompt, build_mechanistic_network, builtin_cohorts, compute_pathway_crosstalk,
+    build_cellgemma_prompt, build_mechanistic_network, builtin_cohorts,
+    compute_cutoff_sensitivity_audit, compute_pathway_crosstalk,
     compute_pathway_world_layout_cached, compute_phenotype_mediation_audit,
     compute_regulator_cascade_audit, compute_regulator_rank_diff, compute_tiered_causal_layout,
-    derive_baseline_genes_from_dataset, format_pathway_crosstalk_csv,
-    format_pathway_crosstalk_json, format_perturbation_synergy_csv,
-    format_perturbation_synergy_json, format_phenotype_mediation_csv,
-    format_phenotype_mediation_json, format_regulator_cascade_csv, format_regulator_cascade_json,
-    format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table,
-    prediction_to_expression_dataset, recompute_and_cache_pathway_layout, run_comparison_analysis,
-    run_core_analysis, screen_pathway_clamps_in_kg, screen_perturbation_synergy,
-    seed_kb::build_seed_knowledge_graph, select_stratified_mechanistic_targets, simulate_map_in_kg,
-    CellGemmaPerturbationSpec, CellGemmaPrediction, CellGemmaPromptInput, ComparisonMetric,
-    CoreAnalysisConfig, CoreAnalysisReport, EdgeSign, EntityKind, ExpressionDataset,
-    KnowledgeGraph, PathwayRescueScreenReport, PerturbationKind, PerturbationSynergyReport,
-    PredictedState, SubcellularLocation, TieredNodeSpec, DEFAULT_CELLGEMMA_MODEL_ID, MIN_NODE_DX,
-    MIN_NODE_DY,
+    derive_baseline_genes_from_dataset, format_cutoff_sensitivity_csv,
+    format_cutoff_sensitivity_json, format_pathway_crosstalk_csv, format_pathway_crosstalk_json,
+    format_perturbation_synergy_csv, format_perturbation_synergy_json,
+    format_phenotype_mediation_csv, format_phenotype_mediation_json, format_regulator_cascade_csv,
+    format_regulator_cascade_json, format_regulator_rank_diff_csv, format_regulator_rank_diff_json,
+    parse_expression_table, prediction_to_expression_dataset, recompute_and_cache_pathway_layout,
+    run_comparison_analysis, run_core_analysis, screen_pathway_clamps_in_kg,
+    screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph,
+    select_stratified_mechanistic_targets, simulate_map_in_kg, CellGemmaPerturbationSpec,
+    CellGemmaPrediction, CellGemmaPromptInput, ComparisonMetric, CoreAnalysisConfig,
+    CoreAnalysisReport, EdgeSign, EntityKind, ExpressionDataset, KnowledgeGraph,
+    PathwayRescueScreenReport, PerturbationKind, PerturbationSynergyReport, PredictedState,
+    SubcellularLocation, TieredNodeSpec, DEFAULT_CELLGEMMA_MODEL_ID, MIN_NODE_DX, MIN_NODE_DY,
 };
 use ca_streams::{
     client::{fetch_remote_stream_conditional, import_local_stream_file},
@@ -334,6 +335,8 @@ enum GuiAction {
     ExportMasterRegulatorCascadeCsvDialog,
     ExportPhenotypeMediationJsonDialog,
     ExportPhenotypeMediationCsvDialog,
+    ExportCutoffSensitivityJsonDialog,
+    ExportCutoffSensitivityCsvDialog,
     ImportCellGemmaDialog,
     RunCellGemmaPredict,
     LoadCellGemmaAsCohort(String),
@@ -367,6 +370,8 @@ enum CaPaletteAction {
     ExportMasterRegulatorCascadeCsv,
     ExportPhenotypeMediationJson,
     ExportPhenotypeMediationCsv,
+    ExportCutoffSensitivityJson,
+    ExportCutoffSensitivityCsv,
     TabCellGemmaStudio,
     ImportCellGemmaFile,
     ToggleAbout,
@@ -555,6 +560,20 @@ const CA_PALETTE_COMMANDS: &[CaPaletteCommand] = &[
         hotkey: "",
         keywords: "export phenotype mediation bottleneck target triads coherence csv",
         action: CaPaletteAction::ExportPhenotypeMediationCsv,
+    },
+    CaPaletteCommand {
+        label: "Export Multi-Cutoff Sensitivity & Robustness Audit (JSON)",
+        category: "Export",
+        hotkey: "",
+        keywords: "export cutoff sensitivity robustness stringent standard exploratory spearman jaccard json",
+        action: CaPaletteAction::ExportCutoffSensitivityJson,
+    },
+    CaPaletteCommand {
+        label: "Export Multi-Cutoff Sensitivity & Robustness Audit (CSV)",
+        category: "Export",
+        hotkey: "",
+        keywords: "export cutoff sensitivity robustness stringent standard exploratory spearman jaccard csv",
+        action: CaPaletteAction::ExportCutoffSensitivityCsv,
     },
     CaPaletteCommand {
         label: "CellGemma: Open Perturbation Studio",
@@ -1755,6 +1774,47 @@ impl CausalAtlasApp {
                     sanitize_filename_stem(&audit.dataset_name)
                 );
                 self.save_csv_dialog(&default_name, &csv_text, "Phenotype Mediation Audit");
+            }
+            GuiAction::ExportCutoffSensitivityJsonDialog => {
+                let ds = &self.cohorts[self.active_cohort_idx];
+                let audit = compute_cutoff_sensitivity_audit(ds, &self.kg);
+                let default_name = format!(
+                    "{}_cutoff_sensitivity_audit.json",
+                    sanitize_filename_stem(&audit.dataset_name)
+                );
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON Multi-Cutoff Sensitivity Audit", &["json"])
+                    .set_file_name(&default_name)
+                    .save_file()
+                {
+                    match std::fs::write(&path, format_cutoff_sensitivity_json(&audit))
+                        .map_err(|e| e.to_string())
+                    {
+                        Ok(()) => {
+                            self.status_banner = format!(
+                                "Exported Multi-Cutoff Sensitivity JSON ({} CoreRobust, {} Moderate, {} SignFlip) to {}",
+                                audit.core_robust_regulators,
+                                audit.moderate_regulators,
+                                audit.sign_flip_regulators,
+                                path.display()
+                            );
+                        }
+                        Err(e) => {
+                            self.status_banner =
+                                format!("Multi-Cutoff Sensitivity JSON export error: {e}")
+                        }
+                    }
+                }
+            }
+            GuiAction::ExportCutoffSensitivityCsvDialog => {
+                let ds = &self.cohorts[self.active_cohort_idx];
+                let audit = compute_cutoff_sensitivity_audit(ds, &self.kg);
+                let csv_text = format_cutoff_sensitivity_csv(&audit);
+                let default_name = format!(
+                    "{}_cutoff_sensitivity_audit.csv",
+                    sanitize_filename_stem(&audit.dataset_name)
+                );
+                self.save_csv_dialog(&default_name, &csv_text, "Multi-Cutoff Sensitivity Audit");
             }
             GuiAction::SaveSnapshotDialog => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -6971,6 +7031,12 @@ impl CausalAtlasApp {
             }
             CaPaletteAction::ExportPhenotypeMediationCsv => {
                 actions.push(GuiAction::ExportPhenotypeMediationCsvDialog);
+            }
+            CaPaletteAction::ExportCutoffSensitivityJson => {
+                actions.push(GuiAction::ExportCutoffSensitivityJsonDialog);
+            }
+            CaPaletteAction::ExportCutoffSensitivityCsv => {
+                actions.push(GuiAction::ExportCutoffSensitivityCsvDialog);
             }
             CaPaletteAction::TabCellGemmaStudio => {
                 self.active_tab = WorkbenchTab::PhenotypeDrugMatch;

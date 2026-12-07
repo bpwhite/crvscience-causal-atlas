@@ -40,6 +40,7 @@ pub mod graph;
 pub mod layout;
 pub mod perturb;
 pub mod seed_kb;
+pub mod sensitivity;
 pub mod stats;
 pub mod ura;
 
@@ -86,6 +87,11 @@ pub use perturb::{
     run_perturbation_match, screen_perturbation_synergy, ComparisonMatrix, ComparisonMetric,
     PerturbationHit, PerturbationRankDiffDigest, PerturbationSynergyHit,
     PerturbationSynergyReport, RegulatorRankDiffEntry,
+};
+pub use sensitivity::{
+    canonical_cutoff_presets, compute_cutoff_sensitivity_audit, format_cutoff_sensitivity_csv,
+    format_cutoff_sensitivity_json, CutoffPresetSnapshot, CutoffPresetSpec,
+    CutoffSensitivityReport, RegulatorSensitivityRow, RegulatorStabilityClass,
 };
 pub use ura::{
     build_mechanistic_network, compute_regulator_cascade_audit, format_regulator_cascade_csv,

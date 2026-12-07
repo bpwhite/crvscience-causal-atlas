@@ -23,13 +23,13 @@ mod theme;
 mod tui;
 
 use ca_core::{
-    build_cellgemma_prompt, builtin_cohorts, compute_pathway_crosstalk,
-    compute_phenotype_mediation_audit, compute_regulator_cascade_audit,
-    compute_regulator_rank_diff, derive_baseline_genes_from_dataset, format_pathway_crosstalk_csv,
-    format_pathway_crosstalk_json, format_pathway_rescue_csv, format_pathway_rescue_json,
-    format_perturbation_synergy_csv, format_perturbation_synergy_json,
-    format_phenotype_mediation_csv, format_phenotype_mediation_json,
-    format_regulator_cascade_csv, format_regulator_cascade_json,
+    build_cellgemma_prompt, builtin_cohorts, compute_cutoff_sensitivity_audit,
+    compute_pathway_crosstalk, compute_phenotype_mediation_audit, compute_regulator_cascade_audit,
+    compute_regulator_rank_diff, derive_baseline_genes_from_dataset, format_cutoff_sensitivity_csv,
+    format_cutoff_sensitivity_json, format_pathway_crosstalk_csv, format_pathway_crosstalk_json,
+    format_pathway_rescue_csv, format_pathway_rescue_json, format_perturbation_synergy_csv,
+    format_perturbation_synergy_json, format_phenotype_mediation_csv,
+    format_phenotype_mediation_json, format_regulator_cascade_csv, format_regulator_cascade_json,
     format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table,
     prediction_to_expression_dataset, run_core_analysis, screen_pathway_clamps_in_kg,
     screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph, simulate_map,
@@ -244,6 +244,19 @@ enum Commands {
         /// Maximum BH-FDR cutoff
         #[arg(long, default_value_t = 0.05)]
         fdr_cutoff: f64,
+    },
+
+    /// Audit upstream regulator & pathway stability across Stringent, Standard, and Exploratory DEG cutoffs
+    SensitivityAudit {
+        /// Optional path to differential expression CSV/TSV (defaults to built-in cohort 0)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Output JSON path for multi-cutoff sensitivity & Spearman/Jaccard stability audit
+        #[arg(long, default_value = "cutoff_sensitivity_audit.json")]
+        json_out: PathBuf,
+        /// Optional output CSV path for per-regulator cutoff stability table
+        #[arg(long)]
+        csv_out: Option<PathBuf>,
     },
 
     /// Predict, import, cache, list, and causally analyze CellGemma (google/cellgemma-e4b) perturbations
@@ -1213,6 +1226,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Saved Phenotype Mediation CSV -> {}", csv_path.display());
             }
         }
+        Commands::SensitivityAudit {
+            input,
+            json_out,
+            csv_out,
+        } => {
+            let mut store = open_seeded_db(&db_path)?;
+            let graph = store.load_knowledge_graph()?;
+            let (dataset, _, _) = load_dataset_and_report(&mut store, &graph, input, 1.0, 0.05)?;
+            let audit = compute_cutoff_sensitivity_audit(&dataset, &graph);
+            std::fs::write(&json_out, format_cutoff_sensitivity_json(&audit))?;
+            println!(
+                "Saved Multi-Cutoff Sensitivity Audit ({} | {} CoreRobust, {} Moderate, {} ThresholdSensitive, {} SignFlip) -> {}",
+                audit.dataset_name,
+                audit.core_robust_regulators,
+                audit.moderate_regulators,
+                audit.threshold_sensitive_regulators,
+                audit.sign_flip_regulators,
+                json_out.display()
+            );
+            if let Some(csv_path) = csv_out {
+                std::fs::write(&csv_path, format_cutoff_sensitivity_csv(&audit))?;
+                println!("Saved Multi-Cutoff Sensitivity CSV -> {}", csv_path.display());
+            }
+        }
         Commands::Cellgemma { action } => {
             let mut store = open_seeded_db(&db_path)?;
             match action {
@@ -1663,6 +1700,28 @@ mod tests {
                 assert_eq!(json_out, PathBuf::from("med.json"));
                 assert_eq!(csv_out, Some(PathBuf::from("med.csv")));
                 assert!((fc_cutoff - 1.5).abs() < 1e-9);
+            }
+            other => panic!("Unexpected parsed command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_sensitivity_audit_subcommand_parses_flags() {
+        let parsed = Cli::try_parse_from([
+            "causal-atlas",
+            "sensitivity-audit",
+            "--json-out",
+            "sens.json",
+            "--csv-out",
+            "sens.csv",
+        ])
+        .expect("sensitivity-audit CLI parses");
+        match parsed.command {
+            Some(Commands::SensitivityAudit {
+                json_out, csv_out, ..
+            }) => {
+                assert_eq!(json_out, PathBuf::from("sens.json"));
+                assert_eq!(csv_out, Some(PathBuf::from("sens.csv")));
             }
             other => panic!("Unexpected parsed command: {other:?}"),
         }

@@ -27,7 +27,7 @@
 3. **Multi-Hop Causal Network Analysis (`cna.rs`)**: Bounded shortest-path search (`K = 1..=3`) across signaling (`E_a`) and transcriptional (`E_t`) edges with `log2` in-degree-binned Monte Carlo permutation p-values sampled via unbiased **partial Fisher-Yates** shuffling.
 4. **Downstream Effects, Regulator Effects & Phenotype Mediation Audit (`dea.rs`)**: Signed Gene Ontology / Open Targets biological process and disease enrichment rendered as a hierarchical TreeMap, bridged with consistent URA targets into 3-tier Regulator Effects cascades and **Phenotype Mediation & Bottleneck Target Auditing** (`compute_phenotype_mediation_audit`, verifying 2-hop sign-coherent `(Regulator → Mediator DEG → Phenotype)` causal triads and ranking bottleneck mediator genes via `mediation-audit` CLI & `Ctrl+K` JSON/CSV exports).
 5. **Rank-Based Signed Perturbation Connectivity & Synergy Screening (`perturb.rs`)**: Two-sample Kolmogorov-Smirnov signed CMap / L1000 enrichment over finite descending `log2FC` ranks with explicit `NaN` / `Inf` guards, scoring therapeutic **Reversers** (`<= -25`) vs. **Mimickers** (`>= +25`), plus pairwise **Reverser Synergy Screening** (`screen_perturbation_synergy`, union DEG coverage, complementary gain, Jaccard target overlap, and 1-click **Clamp Pair** in Pathway Atlas).
-6. **High-Precision Tail Statistics (`stats.rs`)**: Exact `ln(k!)` hypergeometric Fisher tests and `erfc_approx` combining Abramowitz & Stegun 7.1.26 (`|x| <= 5`) with an incomplete-gamma **continued-fraction tail** (`|x| > 5`) preserving ~15-digit relative accuracy deep into extreme p-value tails.
+6. **High-Precision Tail Statistics & Multi-Cutoff Sensitivity Audit (`stats.rs`, `sensitivity.rs`)**: Exact `ln(k!)` hypergeometric Fisher tests and `erfc_approx` combining Abramowitz & Stegun 7.1.26 (`|x| <= 5`) with an incomplete-gamma **continued-fraction tail** (`|x| > 5`) preserving ~15-digit relative accuracy deep into extreme p-value tails, plus a deterministic **Multi-Cutoff Robustness & Sensitivity Audit** (`compute_cutoff_sensitivity_audit`) evaluating DEG counts, pairwise Spearman $\rho$, significant-set Jaccard overlap, and per-regulator `CoreRobust` / `Moderate` / `ThresholdSensitive` / `SignFlip` classifications across `Stringent`, `Standard`, and `Exploratory` presets via `sensitivity-audit` CLI & `Ctrl+K` JSON/CSV exports.
 
 ## Controls & Keyboard Shortcuts
 
@@ -68,6 +68,7 @@ Subcommands:
 - `crosstalk [--input <PATH>] [--min-jaccard <F64>] [--json-out <PATH>] [--csv-out <PATH>] [--fc-cutoff <F64>] [--fdr-cutoff <F64>]`: Compute canonical pathway pairwise Jaccard / Szymkiewicz-Simpson gene-set overlap, activation-Z concordance, and cross-pathway bridge hub genes as JSON and/or CSV
 - `master-regulators [--input <PATH>] [--json-out <PATH>] [--csv-out <PATH>] [--fc-cutoff <F64>] [--fdr-cutoff <F64>]`: Audit upstream master-regulator causal hierarchy (`MasterDriver` / `HubMediator` / `DownstreamEffector`) and greedy minimal DEG set-cover panel as JSON and/or CSV
 - `mediation-audit [--input <PATH>] [--json-out <PATH>] [--csv-out <PATH>] [--fc-cutoff <F64>] [--fdr-cutoff <F64>]`: Audit 3-tier sign-coherent `Regulator → Bottleneck DEG Mediator → Downstream Phenotype` causal triads and export ranked bottleneck mediator genes as JSON and/or CSV
+- `sensitivity-audit [--input <PATH>] [--json-out <PATH>] [--csv-out <PATH>]`: Run the Multi-Cutoff Robustness & Sensitivity Audit across `Stringent` (`1.5 / 0.01`), `Standard` (`1.0 / 0.05`), and `Exploratory` (`0.5 / 0.10`) DEG thresholds, exporting pairwise Spearman $\rho$, Jaccard stability, and per-regulator `CoreRobust` / `SignFlip` classifications as JSON and/or CSV
 - `cellgemma <prompt|predict|import|list|analyze>`: Format strict Gemma 4 residual prompts, run cached HTTP inference against local [`scripts/cellgemma_server.py`](scripts/cellgemma_server.py) or Hugging Face Inference (`HF_TOKEN`), import pre-computed Stage 1/2 predictions into SQLite WAL, and run full `ca-core` causal analysis or Regulator Rank Diff comparisons against predicted perturbation states (*candidate computational hypotheses requiring experimental validation*)
 
 ```bash
@@ -106,7 +107,7 @@ Observed results on the `HUVEC + TNF Inflammatory Cascade` (`28` measured genes,
 
 Artifacts: [`validation/causal_atlas_validation_summary.json`](validation/causal_atlas_validation_summary.json), [`validation/upstream_regulators_ranked.csv`](validation/upstream_regulators_ranked.csv), and [`validation/README.md`](validation/README.md).
 
-- **Workspace Release Test Suite (`cargo test --release`)**: `62 passed; 0 failed` (`ca-app` 21, `ca-core` 29 + 3 `headless_validation`, `ca-streams` 9) with `0` non-test `.unwrap()` calls across all crates.
+- **Workspace Release Test Suite (`cargo test --release`)**: `66 passed; 0 failed` (`ca-app` 22, `ca-core` 32 + 3 `headless_validation`, `ca-streams` 9) with `0` non-test `.unwrap()` calls across all crates.
 
 ## Citation & CRV Science Apps Hub
 
