@@ -23,18 +23,20 @@ mod theme;
 mod tui;
 
 use ca_core::{
-    build_cellgemma_prompt, builtin_cohorts, compute_cutoff_sensitivity_audit,
-    compute_pathway_crosstalk, compute_phenotype_mediation_audit, compute_regulator_cascade_audit,
-    compute_regulator_rank_diff, derive_baseline_genes_from_dataset, format_cutoff_sensitivity_csv,
-    format_cutoff_sensitivity_json, format_pathway_crosstalk_csv, format_pathway_crosstalk_json,
-    format_pathway_rescue_csv, format_pathway_rescue_json, format_perturbation_synergy_csv,
-    format_perturbation_synergy_json, format_phenotype_mediation_csv,
-    format_phenotype_mediation_json, format_regulator_cascade_csv, format_regulator_cascade_json,
-    format_regulator_rank_diff_csv, format_regulator_rank_diff_json, parse_expression_table,
-    prediction_to_expression_dataset, run_core_analysis, screen_pathway_clamps_in_kg,
-    screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph, simulate_map,
-    CellGemmaPerturbationSpec, CellGemmaPromptInput, CoreAnalysisConfig, CoreAnalysisReport,
-    ExpressionDataset, KnowledgeGraph, PerturbationKind, DEFAULT_CELLGEMMA_MODEL_ID,
+    build_cellgemma_prompt, builtin_cohorts, compute_causal_motif_audit,
+    compute_cutoff_sensitivity_audit, compute_pathway_crosstalk, compute_phenotype_mediation_audit,
+    compute_regulator_cascade_audit, compute_regulator_rank_diff,
+    derive_baseline_genes_from_dataset, format_causal_motif_csv, format_causal_motif_json,
+    format_cutoff_sensitivity_csv, format_cutoff_sensitivity_json, format_pathway_crosstalk_csv,
+    format_pathway_crosstalk_json, format_pathway_rescue_csv, format_pathway_rescue_json,
+    format_perturbation_synergy_csv, format_perturbation_synergy_json,
+    format_phenotype_mediation_csv, format_phenotype_mediation_json, format_regulator_cascade_csv,
+    format_regulator_cascade_json, format_regulator_rank_diff_csv, format_regulator_rank_diff_json,
+    parse_expression_table, prediction_to_expression_dataset, run_core_analysis,
+    screen_pathway_clamps_in_kg, screen_perturbation_synergy, seed_kb::build_seed_knowledge_graph,
+    simulate_map, CellGemmaPerturbationSpec, CellGemmaPromptInput, CoreAnalysisConfig,
+    CoreAnalysisReport, ExpressionDataset, KnowledgeGraph, PerturbationKind,
+    DEFAULT_CELLGEMMA_MODEL_ID,
 };
 use ca_streams::{
     client::import_local_stream_file, import_cellgemma_file, predict_cellgemma_cached,
@@ -257,6 +259,25 @@ enum Commands {
         /// Optional output CSV path for per-regulator cutoff stability table
         #[arg(long)]
         csv_out: Option<PathBuf>,
+    },
+
+    /// Audit Alon Feed-Forward Loops (C1-C4/I1-I4), signed feedback cycles & empirical edge frustration
+    MotifAudit {
+        /// Optional path to differential expression CSV/TSV (defaults to built-in cohort 0)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// Output JSON path for signed motif & edge frustration audit
+        #[arg(long, default_value = "causal_motif_audit.json")]
+        json_out: PathBuf,
+        /// Optional output CSV path for FFL, feedback loop, and frustrated edge table
+        #[arg(long)]
+        csv_out: Option<PathBuf>,
+        /// Minimum |log2FC| cutoff
+        #[arg(long, default_value_t = 1.0)]
+        fc_cutoff: f64,
+        /// Maximum BH-FDR cutoff
+        #[arg(long, default_value_t = 0.05)]
+        fdr_cutoff: f64,
     },
 
     /// Predict, import, cache, list, and causally analyze CellGemma (google/cellgemma-e4b) perturbations
@@ -1250,6 +1271,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Saved Multi-Cutoff Sensitivity CSV -> {}", csv_path.display());
             }
         }
+        Commands::MotifAudit {
+            input,
+            json_out,
+            csv_out,
+            fc_cutoff,
+            fdr_cutoff,
+        } => {
+            let mut store = open_seeded_db(&db_path)?;
+            let graph = store.load_knowledge_graph()?;
+            let (dataset, cfg, report) =
+                load_dataset_and_report(&mut store, &graph, input, fc_cutoff, fdr_cutoff)?;
+            let active = dataset.filter_active(cfg.abs_log2fc_cutoff, cfg.fdr_cutoff, &graph);
+            let audit = compute_causal_motif_audit(
+                &dataset.name,
+                &active,
+                &report.upstream_regulators,
+                &graph,
+            );
+            std::fs::write(&json_out, format_causal_motif_json(&audit))?;
+            println!(
+                "Saved Causal Motif & Frustration Audit ({} | {} FFLs [{}C/{}I] | {} feedback loops [{}pos/{}neg] | coherence {:.1}% [{}/{}]) -> {}",
+                audit.dataset_name,
+                audit.total_ffls,
+                audit.coherent_ffls,
+                audit.incoherent_ffls,
+                audit.total_feedback_loops,
+                audit.positive_feedback_loops,
+                audit.negative_feedback_loops,
+                audit.network_coherence_pct,
+                audit.concordant_edges,
+                audit.evaluated_signed_edges,
+                json_out.display()
+            );
+            if let Some(csv_path) = csv_out {
+                std::fs::write(&csv_path, format_causal_motif_csv(&audit))?;
+                println!("Saved Causal Motif & Frustration CSV -> {}", csv_path.display());
+            }
+        }
         Commands::Cellgemma { action } => {
             let mut store = open_seeded_db(&db_path)?;
             match action {
@@ -1722,6 +1781,34 @@ mod tests {
             }) => {
                 assert_eq!(json_out, PathBuf::from("sens.json"));
                 assert_eq!(csv_out, Some(PathBuf::from("sens.csv")));
+            }
+            other => panic!("Unexpected parsed command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_motif_audit_subcommand_parses_flags() {
+        let parsed = Cli::try_parse_from([
+            "causal-atlas",
+            "motif-audit",
+            "--json-out",
+            "motifs.json",
+            "--csv-out",
+            "motifs.csv",
+            "--fc-cutoff",
+            "1.2",
+        ])
+        .expect("motif-audit CLI parses");
+        match parsed.command {
+            Some(Commands::MotifAudit {
+                json_out,
+                csv_out,
+                fc_cutoff,
+                ..
+            }) => {
+                assert_eq!(json_out, PathBuf::from("motifs.json"));
+                assert_eq!(csv_out, Some(PathBuf::from("motifs.csv")));
+                assert!((fc_cutoff - 1.2).abs() < 1e-9);
             }
             other => panic!("Unexpected parsed command: {other:?}"),
         }

@@ -38,6 +38,7 @@ pub mod dataset;
 pub mod dea;
 pub mod graph;
 pub mod layout;
+pub mod motifs;
 pub mod perturb;
 pub mod seed_kb;
 pub mod sensitivity;
@@ -80,6 +81,11 @@ pub use layout::{
     compute_tiered_causal_layout, compute_world_canvas_size, induce_pathway_topology_edges,
     recompute_and_cache_pathway_layout, resolve_normalized_pathway_coords, CompartmentBands,
     PathwayWorldLayout, TieredNodeSpec, TieredWorldLayout, MIN_NODE_DX, MIN_NODE_DY,
+};
+pub use motifs::{
+    compute_causal_motif_audit, format_causal_motif_csv, format_causal_motif_json,
+    CausalMotifAuditReport, FeedForwardLoopEntry, FeedbackLoopEntry, FflType, FrustratedEdgeEntry,
+    FrustrationHubEntry,
 };
 pub use perturb::{
     compute_regulator_rank_diff, format_perturbation_synergy_csv, format_perturbation_synergy_json,
